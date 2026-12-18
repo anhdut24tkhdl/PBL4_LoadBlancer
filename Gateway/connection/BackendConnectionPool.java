@@ -25,7 +25,7 @@ public final class BackendConnectionPool implements AutoCloseable {
     public static final int DEFAULT_MAX_CONNECTIONS_PER_BACKEND = 5;
     public static final int DEFAULT_CONNECT_TIMEOUT_MS = 3000;
     public static final int DEFAULT_ACQUIRE_TIMEOUT_MS = 5000;
-    public static final int DEFAULT_IDLE_TIMEOUT_MS = 30000;
+    public static final int DEFAULT_IDLE_TIMEOUT_MS = 10000;
     public static final int DEFAULT_READ_TIMEOUT_MS = 10000;
 
     private final ConcurrentHashMap<String, BackendPool> pools = new ConcurrentHashMap<>();

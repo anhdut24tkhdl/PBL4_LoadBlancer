@@ -6,7 +6,6 @@ import Gateway.forwarding.RequestForwarder;
 import Gateway.handler.ClientHandler;
 import Gateway.loadbalancer.DynamicLoadBalancer;
 import Gateway.loadbalancer.LoadBalancer;
-import Gateway.loadbalancer.PeakEWMALoadBalancer;
 import Gateway.loadbalancer.LeastConnectionLoadBalancer;
 import Gateway.loadbalancer.WeightedLeastConnectionLoadBalancer;
 import Gateway.loadbalancer.RoundRobinLoadBalancer;
@@ -38,6 +37,8 @@ public class GatewayServer {
     private final int gatewayPort;
     private final int dashboardPort;
     private final String algorithm;
+    private final String gatewayHost;
+    private final String dashboardHost;
 
     private final ThreadPoolExecutor requestPool = new ThreadPoolExecutor(
             20, 20, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(100),
@@ -56,6 +57,8 @@ public class GatewayServer {
         } else {
             this.algorithm = config.getString("loadbalancer.algorithm", "round_robin").trim();
         }
+        this.gatewayHost = config.getString("gateway.host", "127.0.0.1").trim();
+        this.dashboardHost = config.getString("dashboard.host", "127.0.0.1").trim();
     }
 
     public void start() {
@@ -90,7 +93,7 @@ public class GatewayServer {
 
         healthMonitor.start(monitorPool);
 
-        DashboardApiServer dashboardApi = new DashboardApiServer(registry, dashboardPort);
+        DashboardApiServer dashboardApi = new DashboardApiServer(registry, dashboardHost, dashboardPort);
         try {
             dashboardApi.start();
         } catch (Exception e) {
@@ -116,7 +119,7 @@ public class GatewayServer {
 
             try (ServerSocket serverSocket = sslFactory.createServerSocket(
                     gatewayPort, 50,
-                    java.net.InetAddress.getByName("127.0.0.1"))) {
+                    java.net.InetAddress.getByName(gatewayHost))) {
                 AppLogger.LOGGER.info("event=GATEWAY_STARTED gateway_port=" + gatewayPort + " dashboard_port=" + dashboardPort
                         + " algorithm=" + loadBalancer.getClass().getSimpleName());
                 AppLogger.LOGGER.info("event=GATEWAY_STARTED" + " gateway_port=" + gatewayPort + " dashboard_port=" + dashboardPort);

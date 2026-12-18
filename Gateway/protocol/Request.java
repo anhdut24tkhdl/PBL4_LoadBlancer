@@ -6,10 +6,14 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+
+import javax.net.ssl.SSLSocket;
 
 public class Request {
 
@@ -25,6 +29,9 @@ public class Request {
 
     private String query;
     private String clientIp;
+
+    private URI clientAuthority;
+    private String clientScheme;
 
     public Request(
             String method,
@@ -155,6 +162,7 @@ public class Request {
         boolean hasTransferEncoding = false;
         boolean hasExpect = false;
         int hostCount = 0;
+        String hostAuthority = null;
 
         for (int i = 1; i < lines.length; i++) {
 
@@ -208,6 +216,7 @@ public class Request {
                                 400, "Invalid Host header"
                         );
                     }
+                    hostAuthority = value;
                     break;
 
                 case "content-length":
@@ -300,6 +309,8 @@ public class Request {
             length = (int) parsedLength;
         }
 
+        URI parsedAuthority = hostAuthority == null ? null : parseHostAuthority(hostAuthority);
+
         // BƯỚC 5: Đọc chính xác body
         byte[] body = in.readNBytes(length);
 
@@ -327,8 +338,31 @@ public class Request {
         request.query = query;
         request.clientIp =
                 clientSocket.getInetAddress().getHostAddress();
+        request.clientAuthority = parsedAuthority;
+        request.clientScheme = clientSocket instanceof SSLSocket ? "https" : "http";
 
         return request;
+    }
+
+    private static URI parseHostAuthority(String value) throws HttpRequestException {
+        try {
+            URI uri = new URI("https://" + value);
+            int port = uri.getPort();
+
+            if (uri.getHost() != null
+                    && uri.getRawUserInfo() == null
+                    && uri.getRawPath().isEmpty()
+                    && uri.getRawQuery() == null
+                    && uri.getRawFragment() == null
+                    && !value.endsWith(":")
+                    && (port == -1 || (port > 0 && port <= 65535))) {
+                return uri;
+            }
+        } catch (URISyntaxException ignored) {
+            // Trả cùng mã lỗi cho mọi Host sai định dạng.
+        }
+
+        throw new HttpRequestException(400, "Invalid Host header");
     }
 
     // Ghi request sang Tomcat
@@ -358,6 +392,30 @@ public class Request {
                     );
                 }
             }
+        }
+
+        forwarded.keySet().removeIf(key -> {
+            String lower = key.toLowerCase(Locale.ROOT);
+            return lower.equals("forwarded")
+                    || lower.startsWith("x-forwarded-")
+                    || (clientAuthority != null && lower.equals("host"));
+        });
+
+        if (clientIp != null) {
+            forwarded.put("X-Forwarded-For", clientIp);
+        }
+        if (clientScheme != null) {
+            forwarded.put("X-Forwarded-Proto", clientScheme);
+        }
+        if (clientAuthority != null) {
+            forwarded.put("Host", clientAuthority.getRawAuthority());
+            forwarded.put("X-Forwarded-Host", clientAuthority.getHost());
+
+            int port = clientAuthority.getPort();
+            if (port == -1) {
+                port = "https".equals(clientScheme) ? 443 : 80;
+            }
+            forwarded.put("X-Forwarded-Port", Integer.toString(port));
         }
 
         forwarded.entrySet().removeIf(entry -> {

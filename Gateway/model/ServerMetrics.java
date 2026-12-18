@@ -9,7 +9,6 @@ public class ServerMetrics {
     private volatile double cpuUsage = -1.0;
     private volatile double ramUsage = -1.0;
     private volatile double latency = -1.0;
-    private volatile double networkUsage = -1.0;
 
     // Hằng số thời gian 10 giây. Sau 10 giây, ảnh hưởng của số đo cũ
     // còn khoảng e^-1, tương đương 36,8%.
@@ -58,14 +57,6 @@ public class ServerMetrics {
         // Các mẫu tiếp theo
         latency = LATENCY_ALPHA * sampleMs
                 + (1 - LATENCY_ALPHA) * latency;
-    }
-
-    public double getNetworkUsage() {
-        return networkUsage;
-    }
-
-    public void setNetworkUsage(double networkUsage) {
-        this.networkUsage = networkUsage;
     }
 
     private double remainingWeight(long elapsedNanos) {
