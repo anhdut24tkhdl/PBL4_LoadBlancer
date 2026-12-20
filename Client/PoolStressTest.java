@@ -10,7 +10,7 @@ import java.util.concurrent.Executors;
 
 public class PoolStressTest {
     private static final String GATEWAY_HOST = "localhost";
-    private static final int GATEWAY_PORT = 5000;
+    private static final int GATEWAY_PORT = Integer.getInteger("gateway.port", 5010);
 
     public static void main(String[] args) throws Exception {
         System.out.println("========== BẮT ĐẦU TEST CONNECTION POOL ==========");

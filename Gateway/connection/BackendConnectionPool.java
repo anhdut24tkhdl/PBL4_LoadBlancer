@@ -27,6 +27,7 @@ public final class BackendConnectionPool implements AutoCloseable {
     public static final int DEFAULT_ACQUIRE_TIMEOUT_MS = 5000;
     public static final int DEFAULT_IDLE_TIMEOUT_MS = 10000;
     public static final int DEFAULT_READ_TIMEOUT_MS = 10000;
+    private static final long WAIT_SLICE_MS = 50;
 
     private final ConcurrentHashMap<String, BackendPool> pools = new ConcurrentHashMap<>();
     private final int maxConnections;
@@ -87,6 +88,12 @@ public final class BackendConnectionPool implements AutoCloseable {
             return;
         }
         pool.invalidate(connection);
+    }
+
+    /** Đóng các kết nối rảnh của Backend (gọi khi Backend DOWN/UP để không dùng lại socket cũ). */
+    public void clearIdle(BackendServer backend) {
+        BackendPool pool = pools.get(keyOf(backend));
+        if (pool != null) pool.clearIdle();
     }
 
     public int getConnectionCount(BackendServer backend) {
@@ -156,44 +163,81 @@ public final class BackendConnectionPool implements AutoCloseable {
         private PooledConnection acquire() throws IOException {
             if (poolClosed || closed) throw new IOException("Pool is closed for " + backend.getName());
 
-            // BƯỚC 1: KIỂM TRA IDLE QUEUE TRƯỚC    
-            PooledConnection connection;
-            while ((connection = idle.poll()) != null) {
-                long idleMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - connection.lastUsedNanos);
-                if (connection.isUsable() && idleMs <= idleTimeoutMs) {
-                    AppLogger.LOGGER.info("event=BACKEND_CONNECTION_REUSED backend="
-                            + backend.getName() + " connection_id=" + connection.id);
-                    // Có kết nối sẵn: Lấy ra dùng ngay, KHÔNG CẦN xin permit từ Semaphore!
-                    return connection;
-                }
-                // Kết nối cũ hỏng hoặc hết hạn -> loại bỏ và hoàn trả permit để tạo socket khác sau này
-                discard(connection);
-                slots.release();
-            }
-            // BƯỚC 2: QUEUE TRỐNG -> THỬ LẤY PERMIT TỪ SEMAPHORE
-            boolean acquiredPermit = false;
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(acquireTimeoutMs);
             try {
-                acquiredPermit = slots.tryAcquire(acquireTimeoutMs, TimeUnit.MILLISECONDS);
-                if (!acquiredPermit) {
-                    throw new SocketTimeoutException("Timed out waiting for a connection permit from "
-                            + backend.getName() + " (limit=" + maxConnections + ")");
+                while (true) {
+                    // BƯỚC 1: lấy kết nối rảnh (kết nối rảnh đã giữ sẵn permit)
+                    PooledConnection connection;
+                    while ((connection = idle.poll()) != null) {
+                        if (isReusable(connection)) {
+                            logReused(connection);
+                            return connection;
+                        }
+                        discard(connection);
+                        slots.release();
+                    }
+
+                    // BƯỚC 2: còn permit thì tạo kết nối mới, không chờ
+                    if (slots.tryAcquire()) {
+                        try {
+                            if (poolClosed || closed) {
+                                throw new IOException("Pool is closed for " + backend.getName());
+                            }
+                            return createConnection();
+                        } catch (IOException | RuntimeException e) {
+                            // Tạo kết nối thất bại -> trả permit để không rò rỉ slot
+                            slots.release();
+                            throw e;
+                        }
+                    }
+
+                    // BƯỚC 3: pool đầy -> chờ một kết nối được trả về idle.
+                    // Chờ trên chính hàng đợi idle (không chờ Semaphore) để bắt được kết nối vừa
+                    // release(); vòng lặp tự thấy permit do invalidate()/clearIdle() trả về.
+                    long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                    if (remainingMs <= 0) {
+                        throw new SocketTimeoutException("Timed out waiting for a connection permit from "
+                                + backend.getName() + " (limit=" + maxConnections + ")");
+                    }
+                    connection = idle.poll(Math.min(remainingMs, WAIT_SLICE_MS), TimeUnit.MILLISECONDS);
+                    if (connection != null) {
+                        if (isReusable(connection)) {
+                            logReused(connection);
+                            return connection;
+                        }
+                        discard(connection);
+                        slots.release();
+                    }
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                throw new IOException("Interrupted while waiting for backend connection permit", e);
+                throw new IOException("Interrupted while waiting for backend connection", e);
             }
-            // BƯỚC 3: ĐÃ CÓ PERMIT -> TIẾN HÀNH TẠO SOCKET MỚI
-            try {
-                if (poolClosed || closed) {
-                    throw new IOException("Pool is closed for " + backend.getName());
-                }
-                return createConnection();
-            } catch (IOException | RuntimeException e) {
-                // Tạo kết nối thất bại -> hoàn trả permit ngay để không bị rò rỉ (leak) slot
-                slots.release();
-                throw e;
-            }
+        }
 
+        private boolean isReusable(PooledConnection connection) {
+            long idleMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - connection.lastUsedNanos);
+            return connection.isUsable() && idleMs <= idleTimeoutMs;
+        }
+
+        private void logReused(PooledConnection connection) {
+            AppLogger.LOGGER.info("event=BACKEND_CONNECTION_REUSED backend="
+                    + backend.getName() + " connection_id=" + connection.id);
+        }
+
+        /** Đóng toàn bộ kết nối rảnh (dùng khi Backend đổi trạng thái UP/DOWN). */
+        private void clearIdle() {
+            PooledConnection connection;
+            int cleared = 0;
+            while ((connection = idle.poll()) != null) {
+                discard(connection);
+                slots.release();
+                cleared++;
+            }
+            if (cleared > 0) {
+                AppLogger.LOGGER.info("event=BACKEND_IDLE_CLEARED backend=" + backend.getName()
+                        + " connections=" + cleared);
+            }
         }
 
         private PooledConnection createConnection() throws IOException {

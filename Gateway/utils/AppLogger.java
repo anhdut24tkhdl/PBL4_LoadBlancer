@@ -15,7 +15,7 @@ public class AppLogger {
         try {
             Files.createDirectories(Path.of("logs"));
 
-            FileHandler handler = new FileHandler("logs/gateway.log", true);
+            FileHandler handler = new FileHandler("logs/gateway.%g.log", 5_000_000, 5, true);
 
             handler.setFormatter(new SimpleFormatter());
             LOGGER.addHandler(handler);
