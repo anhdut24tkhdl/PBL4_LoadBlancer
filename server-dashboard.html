@@ -78,13 +78,19 @@
             <div><h2>${server.name}</h2><span class="label">${server.host}</span></div>
             <span class="status ${server.alive ? 'up' : 'down'}">${server.alive ? 'UP' : 'DOWN'}</span>
           </div>
-          ${metric('CPU', `${server.cpu.toFixed(1)}%`, server.cpu)}
-          ${metric('RAM', `${server.ram.toFixed(1)}%`, server.ram)}
-          ${metric('Latency', `${server.latency.toFixed(1)} ms`, server.latency / 2)}
+          ${metric('CPU', formatMetric(server.cpu, '%'), server.cpu)}
+          ${metric('RAM', formatMetric(server.ram, '%'), server.ram)}
+          ${metric('Latency', formatMetric(server.latency, ' ms'), server.latency / 2)}
           ${metric('Kết nối', String(server.connections), server.connections * 10)}
         </article>
       `).join('');
     }
+
+    function formatMetric(value, unit) {
+    return Number.isFinite(value) && value >= 0
+        ? `${value.toFixed(1)}${unit}`
+        : 'N/A';
+}
 
     // Gateway hoặc API sau này có thể gọi hàm này bằng dữ liệu thật.
     function updateServerMetrics(newServers) {

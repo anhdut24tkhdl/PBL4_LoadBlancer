@@ -30,7 +30,6 @@ public class GenericServer {
     public void start() {
         try {
             serverSocket = new ServerSocket(port);
-
             System.out.println("=================================================");
             System.out.println("   " + name + " da khoi dong tai port: " + port);
             System.out.println("=================================================");
@@ -69,20 +68,13 @@ public class GenericServer {
     }
 
     public synchronized void stop() {
-        if (!running) {
-            return;
-        }
-
+        if (!running) return;
         running = false;
-
         try {
-            if (serverSocket != null && !serverSocket.isClosed()) {
-                serverSocket.close();
-            }
+            if (serverSocket != null && !serverSocket.isClosed()) serverSocket.close();
         } catch (IOException e) {
             System.err.println("[" + name + "] Loi dong server: " + e.getMessage());
         }
-
         threadPool.shutdown();
         System.out.println("[" + name + "] Da dung.");
     }
