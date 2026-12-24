@@ -16,16 +16,17 @@ public class DashboardApiServer {
     private final ServerRegistry registry;
     private HttpServer httpServer;
     private final int dashboardPort;
+    private final String bindHost;
 
-
-    public DashboardApiServer(ServerRegistry registry, int dashboardPort) {
+    public DashboardApiServer(ServerRegistry registry, String bindHost, int dashboardPort) {
         this.registry = registry;
-        this.dashboardPort=dashboardPort;
+        this.bindHost = bindHost;
+        this.dashboardPort = dashboardPort;
     }
 
     public void start() throws IOException {
         httpServer = HttpServer.create(
-                new InetSocketAddress(this.dashboardPort),
+                new InetSocketAddress(bindHost, dashboardPort),
                 0);
 
         httpServer.createContext(
@@ -37,8 +38,10 @@ public class DashboardApiServer {
 
         httpServer.start();
 
-        System.out.println(
-                "Dashboard API: http://localhost:5005/api/servers");
+        System.out.printf(
+                "Dashboard API port: %d (/api/servers)%n",
+                httpServer.getAddress().getPort()
+        );
     }
 
     private void handleServers(HttpExchange exchange)

@@ -6,6 +6,7 @@ import java.io.OutputStream;
 import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 
 public class RequestHandler implements Runnable {
     private final Socket clientSocket;
@@ -20,113 +21,142 @@ public class RequestHandler implements Runnable {
 
     @Override
     public void run() {
-        try (
-                Socket socket = clientSocket;
-                BufferedReader reader = new BufferedReader(
-                        new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
-                OutputStream output = socket.getOutputStream()
-        ) {
-            String requestLine = reader.readLine();
-            if (requestLine == null || requestLine.isBlank()) {
-                return;
-            }
+        try (Socket socket = clientSocket;
+             BufferedReader reader = new BufferedReader(
+                     new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+             OutputStream output = socket.getOutputStream()) {
 
-            String[] parts = requestLine.split(" ");
-            if (parts.length != 3) {
-                sendResponse(output, 400, "Bad Request", "Invalid HTTP request");
-                return;
-            }
+            socket.setSoTimeout(20000);
 
-            String method = parts[0];
-            String target = parts[1];
+            // One worker owns a socket and handles sequential HTTP/1.1 requests.
+            while (!socket.isClosed()) {
+                String requestLine = reader.readLine();
+                if (requestLine == null) {
+                    break;
+                }
+                if (requestLine.isBlank()) {
+                    continue;
+                }
 
-            while (true) {
-                String header = reader.readLine();
-                if (header == null || header.isEmpty()) {
+                String[] parts = requestLine.trim().split("\\s+", 3);
+                if (parts.length != 3) {
+                    sendResponse(output, 400, "Bad Request", "Invalid HTTP request", "text/plain; charset=UTF-8", true);
+                    break;
+                }
+
+                String method = parts[0];
+                String target = parts[1];
+                String version = parts[2];
+                boolean clientAskedClose = false;
+                boolean invalidHeaders = false;
+
+                String header;
+                while ((header = reader.readLine()) != null && !header.isEmpty()) {
+                    int colon = header.indexOf(':');
+                    if (colon <= 0) {
+                        invalidHeaders = true;
+                        continue;
+                    }
+                    String key = header.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+                    String value = header.substring(colon + 1).trim().toLowerCase(Locale.ROOT);
+                    if ("connection".equals(key) && value.contains("close")) {
+                        clientAskedClose = true;
+                    }
+                }
+
+                if (invalidHeaders) {
+                    sendResponse(output, 400, "Bad Request", "Invalid HTTP headers", "text/plain; charset=UTF-8", true);
+                    break;
+                }
+
+                boolean closeAfterResponse = clientAskedClose || !"HTTP/1.1".equalsIgnoreCase(version);
+                if (!"GET".equalsIgnoreCase(method)) {
+                    sendResponse(output, 405, "Method Not Allowed", "Only GET is supported",
+                            "text/plain; charset=UTF-8", closeAfterResponse);
+                } else {
+                    String path = target;
+                    String query = "";
+                    int questionMark = target.indexOf('?');
+                    if (questionMark >= 0) {
+                        path = target.substring(0, questionMark);
+                        query = target.substring(questionMark + 1);
+                    }
+
+                    if ("/".equals(path)) {
+                        sendResponse(output, 200, "OK", "Hello from " + serverName, "text/plain; charset=UTF-8", closeAfterResponse);
+                    } else if ("/test".equals(path)) {
+                        sendResponse(output, 200, "OK", "Backend test successful: " + serverName,
+                                "text/plain; charset=UTF-8", closeAfterResponse);
+                    } else if ("/delay".equals(path)) {
+                        int delay = getDelay(query);
+                        if (delay < 0) {
+                            sendResponse(output, 400, "Bad Request", "Invalid delay", "text/plain; charset=UTF-8", closeAfterResponse);
+                        } else {
+                            Thread.sleep(delay);
+                            sendResponse(output, 200, "OK", "Delayed " + delay + " ms by " + serverName,
+                                    "text/plain; charset=UTF-8", closeAfterResponse);
+                        }
+                    } else if ("/metrics".equals(path)
+                            || "/OnlineExam/api/metrics".equals(path) && "METRICS".equalsIgnoreCase(getQueryParameter(query, "cmd"))
+                            || "METRICS".equalsIgnoreCase(path)) {
+                        SystemMonitor.Metrics metrics = systemMonitor.getCurrentMetrics();
+                        String body = metrics.cpuPercent() + " " + metrics.ramPercent();
+                        sendResponse(output, 200, "OK", body, "text/plain; charset=UTF-8", closeAfterResponse);
+                    } else {
+                        sendResponse(output, 404, "Not Found", "Endpoint not found",
+                                "text/plain; charset=UTF-8", closeAfterResponse);
+                    }
+                }
+
+                if (closeAfterResponse) {
                     break;
                 }
             }
-
-            if (!"GET".equalsIgnoreCase(method)) {
-                sendResponse(output, 405, "Method Not Allowed", "Only GET is supported");
-                return;
-            }
-
-            String path = target;
-            String query = "";
-            int questionMark = target.indexOf('?');
-
-            if (questionMark >= 0) {
-                path = target.substring(0, questionMark);
-                query = target.substring(questionMark + 1);
-            }
-
-            if ("/".equals(path)) {
-                sendResponse(output, 200, "OK", "Hello from " + serverName);
-            } else if ("/test".equals(path)) {
-                sendResponse(output, 200, "OK", "Backend test successful: " + serverName);
-            } else if ("/delay".equals(path)) {
-                int delay = getDelay(query);
-                if (delay < 0) {
-                    sendResponse(output, 400, "Bad Request", "Invalid delay");
-                    return;
-                }
-
-                Thread.sleep(delay);
-                sendResponse(output, 200, "OK", "Delayed " + delay + " ms by " + serverName);
-            } else if ("/metrics".equals(path)) {
-                SystemMonitor.Metrics metrics = systemMonitor.getCurrentMetrics();
-                String body = "{\"server\":\"" + serverName
-                        + "\",\"cpu\":" + metrics.cpuPercent()
-                        + ",\"ram\":" + metrics.ramPercent() + "}";
-
-                sendResponse(output, 200, "OK", body, "application/json");
-            } else if ("METRICS".equalsIgnoreCase(path)) {
-                SystemMonitor.Metrics metrics = systemMonitor.getCurrentMetrics();
-                String body = metrics.cpuPercent() + " " + metrics.ramPercent();
-                sendResponse(output, 200, "OK", body);
-            } else {
-                sendResponse(output, 404, "Not Found", "Endpoint not found");
-            }
+        } catch (java.net.SocketTimeoutException e) {
+            // Idle keep-alive socket expired; this is expected pool lifecycle behavior.
         } catch (Exception e) {
             System.err.println("[" + serverName + "] Request error: " + e.getMessage());
         }
     }
 
-    private int getDelay(String query) {
-        if (query == null || query.isEmpty()) {
-            return -1;
-        }
-
+    private String getQueryParameter(String query, String name) {
+        if (query == null || query.isEmpty()) return null;
         for (String parameter : query.split("&")) {
-            String[] pair = parameter.split("=");
-            if (pair.length == 2 && "ms".equals(pair[0])) {
-                try {
-                    return Integer.parseInt(URLDecoder.decode(pair[1], StandardCharsets.UTF_8));
-                } catch (NumberFormatException e) {
-                    return -1;
+            int equals = parameter.indexOf('=');
+            String key = equals >= 0 ? parameter.substring(0, equals) : parameter;
+            String value = equals >= 0 ? parameter.substring(equals + 1) : "";
+            try {
+                if (name.equals(URLDecoder.decode(key, StandardCharsets.UTF_8))) {
+                    return URLDecoder.decode(value, StandardCharsets.UTF_8);
                 }
+            } catch (IllegalArgumentException ignored) {
+                return null;
             }
         }
-
-        return -1;
+        return null;
     }
 
-    private void sendResponse(OutputStream output, int statusCode, String statusText, String body)
-            throws Exception {
-        sendResponse(output, statusCode, statusText, body, "text/plain; charset=UTF-8");
+    private int getDelay(String query) {
+        String value = getQueryParameter(query, "ms");
+        if (value == null) return -1;
+        try {
+            int delay = Integer.parseInt(value);
+            return delay >= 0 && delay <= 60000 ? delay : -1;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
     }
 
     private void sendResponse(OutputStream output, int statusCode, String statusText,
-                              String body, String contentType) throws Exception {
+                              String body, String contentType, boolean close) throws Exception {
         byte[] bodyBytes = body.getBytes(StandardCharsets.UTF_8);
         String response = "HTTP/1.1 " + statusCode + " " + statusText + "\r\n"
                 + "Content-Type: " + contentType + "\r\n"
                 + "Content-Length: " + bodyBytes.length + "\r\n"
                 + "X-Backend-Name: " + serverName + "\r\n"
-                + "Connection: close\r\n\r\n";
+                + "Connection: " + (close ? "close" : "keep-alive") + "\r\n\r\n";
 
-        output.write(response.getBytes(StandardCharsets.UTF_8));
+        output.write(response.getBytes(StandardCharsets.US_ASCII));
         output.write(bodyBytes);
         output.flush();
     }

@@ -1,0 +1,5 @@
+*
+!Gateway/
+!Gateway/**
+!docker/
+!docker/gateway-entrypoint.sh
