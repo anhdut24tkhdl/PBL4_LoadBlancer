@@ -16,16 +16,17 @@ public class DashboardApiServer {
     private final ServerRegistry registry;
     private HttpServer httpServer;
     private final int dashboardPort;
+    private final String bindHost;
 
-
-    public DashboardApiServer(ServerRegistry registry, int dashboardPort) {
+    public DashboardApiServer(ServerRegistry registry, String bindHost, int dashboardPort) {
         this.registry = registry;
-        this.dashboardPort=dashboardPort;
+        this.bindHost = bindHost;
+        this.dashboardPort = dashboardPort;
     }
 
     public void start() throws IOException {
         httpServer = HttpServer.create(
-                new InetSocketAddress(this.dashboardPort),
+                new InetSocketAddress(bindHost, dashboardPort),
                 0);
 
         httpServer.createContext(
@@ -37,8 +38,10 @@ public class DashboardApiServer {
 
         httpServer.start();
 
-        System.out.println(
-                "Dashboard API: http://localhost:5005/api/servers");
+        System.out.printf(
+                "Dashboard API port: %d (/api/servers)%n",
+                httpServer.getAddress().getPort()
+        );
     }
 
     private void handleServers(HttpExchange exchange)
@@ -70,11 +73,11 @@ public class DashboardApiServer {
 
             json.append("{")
                     .append("\"name\":\"")
-                    .append(server.getName())
+                    .append(jsonEscape(server.getName()))
                     .append("\",")
 
                     .append("\"host\":\"")
-                    .append(server.getHost())
+                    .append(jsonEscape(server.getHost()))
                     .append(":")
                     .append(server.getPort())
                     .append("\",")
@@ -97,6 +100,10 @@ public class DashboardApiServer {
 
                     .append("\"connections\":")
                     .append(server.getActiveConnections())
+                    .append(",")
+
+                    .append("\"totalRequests\":")
+                    .append(server.getTotalRequests())
 
                     .append("}");
 
@@ -123,5 +130,23 @@ public class DashboardApiServer {
 
         exchange.getResponseBody().write(response);
         exchange.close();
+    }
+
+    private static String jsonEscape(String value) {
+        if (value == null) return "";
+        StringBuilder out = new StringBuilder(value.length() + 8);
+        for (char ch : value.toCharArray()) {
+            switch (ch) {
+                case '"': out.append("\\\""); break;
+                case '\\': out.append("\\\\"); break;
+                case '\n': out.append("\\n"); break;
+                case '\r': out.append("\\r"); break;
+                case '\t': out.append("\\t"); break;
+                default:
+                    if (ch < 0x20) out.append(String.format("\\u%04x", (int) ch));
+                    else out.append(ch);
+            }
+        }
+        return out.toString();
     }
 }
