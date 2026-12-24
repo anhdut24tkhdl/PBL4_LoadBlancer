@@ -7,11 +7,11 @@ import java.net.Socket;
 
 public class Client {
     private static final String GATEWAY_HOST = "localhost";
-    private static final int GATEWAY_PORT = 5000;
+    private static final int GATEWAY_PORT = Integer.getInteger("gateway.port", 5010);
 
     public void sendRequest() {
         try (
-                Socket socket = new Socket(GATEWAY_HOST, GATEWAY_PORT);
+                Socket socket = GatewayTLS.connect(GATEWAY_HOST, GATEWAY_PORT);
                 BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream()));
                 PrintWriter writer = new PrintWriter(socket.getOutputStream(), true)) {
 
@@ -28,8 +28,8 @@ public class Client {
             String serverName = "Unknown Server";
             String line;
             while ((line = reader.readLine()) != null && !line.isEmpty()) {
-                if (line.toLowerCase().startsWith("x-backend-server:")) {
-                    serverName = line.substring("x-backend-server:".length()).trim();
+                if (line.toLowerCase().startsWith("x-backend-name:")) {
+                    serverName = line.substring("x-backend-name:".length()).trim();
                 }
             }
 

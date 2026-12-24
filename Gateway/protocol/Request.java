@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
@@ -19,6 +20,9 @@ public class Request {
 
     private static final int MAX_HEADER_BYTES = 16 * 1024;
     private static final int MAX_BODY_BYTES = 2 * 1024 * 1024;
+    // Hạn tổng (không phải mỗi lần đọc) để chống client gửi từng byte rất chậm (slow client)
+    private static final long HEADER_DEADLINE_NANOS = 10_000_000_000L;
+    private static final long BODY_DEADLINE_NANOS = 30_000_000_000L;
     private static final int MAX_REQUEST_LINE = 8192;
 
     private final String method;
@@ -72,8 +76,13 @@ public class Request {
 
         int a = -1, b = -1, c = -1;
         boolean complete = false;
+        long headerDeadline = System.nanoTime() + HEADER_DEADLINE_NANOS;
 
         while (buffer.size() < MAX_HEADER_BYTES) {
+
+            if (System.nanoTime() > headerDeadline) {
+                throw new SocketTimeoutException("Request headers took too long");
+            }
 
             int current = in.read();
 
@@ -312,9 +321,19 @@ public class Request {
         URI parsedAuthority = hostAuthority == null ? null : parseHostAuthority(hostAuthority);
 
         // BƯỚC 5: Đọc chính xác body
-        byte[] body = in.readNBytes(length);
+        byte[] body = new byte[length];
+        int bodyRead = 0;
+        long bodyDeadline = System.nanoTime() + BODY_DEADLINE_NANOS;
+        while (bodyRead < length) {
+            if (System.nanoTime() > bodyDeadline) {
+                throw new SocketTimeoutException("Request body took too long");
+            }
+            int n = in.read(body, bodyRead, length - bodyRead);
+            if (n == -1) break;
+            bodyRead += n;
+        }
 
-        if (body.length != length) {
+        if (bodyRead != length) {
             throw new HttpRequestException(
                     400, "Incomplete request body"
             );

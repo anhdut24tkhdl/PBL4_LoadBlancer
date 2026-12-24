@@ -9,6 +9,7 @@ FROM eclipse-temurin:21-jre
 
 WORKDIR /opt/gateway
 COPY --from=build /classes/ ./classes/
+COPY config.properties ./config.properties
 COPY docker/gateway-entrypoint.sh ./gateway-entrypoint.sh
 RUN sed -i 's/\r$//' gateway-entrypoint.sh
 

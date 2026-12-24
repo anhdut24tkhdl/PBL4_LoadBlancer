@@ -57,8 +57,9 @@ public class GatewayServer {
         } else {
             this.algorithm = config.getString("loadbalancer.algorithm", "round_robin").trim();
         }
-        this.gatewayHost = config.getString("gateway.host", "127.0.0.1").trim();
-        this.dashboardHost = config.getString("dashboard.host", "127.0.0.1").trim();
+        // Biến môi trường ưu tiên hơn file cấu hình (cần cho Docker: GATEWAY_HOST=0.0.0.0)
+        this.gatewayHost = envOrConfig("GATEWAY_HOST", "gateway.host", "127.0.0.1");
+        this.dashboardHost = envOrConfig("DASHBOARD_HOST", "dashboard.host", "127.0.0.1");
     }
 
     public void start() {
@@ -88,7 +89,8 @@ public class GatewayServer {
 
         HealthMonitor healthMonitor = new HealthMonitor(
                 registry,
-                metricsPath
+                metricsPath,
+                connectionPool
         );
 
         healthMonitor.start(monitorPool);
@@ -122,15 +124,28 @@ public class GatewayServer {
                     java.net.InetAddress.getByName(gatewayHost))) {
                 AppLogger.LOGGER.info("event=GATEWAY_STARTED gateway_port=" + gatewayPort + " dashboard_port=" + dashboardPort
                         + " algorithm=" + loadBalancer.getClass().getSimpleName());
-                AppLogger.LOGGER.info("event=GATEWAY_STARTED" + " gateway_port=" + gatewayPort + " dashboard_port=" + dashboardPort);
                 System.out.println("=================================================");
                 System.out.println("   Gateway đang chạy tại port " + gatewayPort);
                 System.out.println("   Thuật toán: " + loadBalancer.getClass().getSimpleName());
                 System.out.println("   Dashboard API tại: http://localhost:" + dashboardPort + "/api/servers");
                 System.out.println("=================================================");
 
-                while (true) {
-                    Socket clientSocket = serverSocket.accept();
+                while (!serverSocket.isClosed()) {
+                    Socket clientSocket;
+                    try {
+                        clientSocket = serverSocket.accept();
+                    } catch (IOException e) {
+                        if (serverSocket.isClosed()) break;
+                        // Lỗi thoáng qua (ví dụ hết file descriptor): ghi log và tiếp tục nhận kết nối.
+                        AppLogger.LOGGER.log(Level.WARNING, "event=ACCEPT_ERROR", e);
+                        try {
+                            Thread.sleep(100);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                        continue;
+                    }
                     try {
                         requestPool.execute(new ClientHandler(clientSocket, loadBalancer, forwarder));
                     } catch (RejectedExecutionException e) {
@@ -143,6 +158,9 @@ public class GatewayServer {
                             + " queue_capacity=" + (requestPool.getQueue().size()
                             + requestPool.getQueue().remainingCapacity())
                         );
+                    } catch (RuntimeException e) {
+                        closeQuietly(clientSocket);
+                        AppLogger.LOGGER.log(Level.WARNING, "event=DISPATCH_ERROR", e);
                     }
                 }
             } 
@@ -157,19 +175,22 @@ public class GatewayServer {
     }
 
     private void rejectClient(Socket clientSocket) {
-        byte[] body = "Service Unavailable".getBytes(StandardCharsets.UTF_8);
-        try (Socket socket = clientSocket; OutputStream output = socket.getOutputStream()) {
-            String headers = "HTTP/1.1 503 Service Unavailable\r\n"
-                    + "Content-Type: text/plain; charset=UTF-8\r\n"
-                    + "Content-Length: " + body.length + "\r\n"
-                    + "Connection: close\r\n\r\n";
-            output.write(headers.getBytes(StandardCharsets.US_ASCII));
-            output.write(body);
-            output.flush();
-        } catch (IOException e) {
-            //"Không thể gửi phản hồi 503 cho client bị từ chối."
-            AppLogger.LOGGER.log(Level.FINE, "event=REJECTED_CLIENT_503_WRITE_FAILED", e);
+        // Gateway đang quá tải: chỉ đóng kết nối. Ghi 503 trên SSLSocket sẽ bắt tay TLS ngay trên
+        // luồng accept, và một client chậm có thể làm treo toàn bộ việc nhận kết nối mới.
+        closeQuietly(clientSocket);
+    }
+
+    private static void closeQuietly(Socket socket) {
+        try {
+            socket.close();
+        } catch (IOException ignored) {
         }
+    }
+
+    private String envOrConfig(String envName, String configKey, String defaultValue) {
+        String fromEnv = System.getenv(envName);
+        if (fromEnv != null && !fromEnv.isBlank()) return fromEnv.trim();
+        return config.getString(configKey, defaultValue).trim();
     }
 
     private LoadBalancer createLoadBalancer(String algo, ServerRegistry registry)
@@ -187,12 +208,15 @@ public class GatewayServer {
             System.out.println("[Gateway] Kich hoat thuat toan: DYNAMIC(Multi-metrics)");
             return new DynamicLoadBalancer(registry);
 
+            default:
+                AppLogger.LOGGER.warning("event=UNKNOWN_ALGORITHM value=" + algo + " fallback=round_robin");
+                System.out.println("[Gateway] Không nhận ra thuật toán '" + algo + "', dùng ROUND ROBIN");
+                return new RoundRobinLoadBalancer(registry);
             case "round_robin":
             case "roundrobin":
             case "rr":
-            default:
-            System.out.println("[Gateway] Kich hoat thuat toan: ROUND ROBIN");
-            return new RoundRobinLoadBalancer(registry);
+                System.out.println("[Gateway] Kich hoat thuat toan: ROUND ROBIN");
+                return new RoundRobinLoadBalancer(registry);
 
             case "weighted_least_connection":
             case "weightedleastconnection":

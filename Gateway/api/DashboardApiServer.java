@@ -73,11 +73,11 @@ public class DashboardApiServer {
 
             json.append("{")
                     .append("\"name\":\"")
-                    .append(server.getName())
+                    .append(jsonEscape(server.getName()))
                     .append("\",")
 
                     .append("\"host\":\"")
-                    .append(server.getHost())
+                    .append(jsonEscape(server.getHost()))
                     .append(":")
                     .append(server.getPort())
                     .append("\",")
@@ -130,5 +130,23 @@ public class DashboardApiServer {
 
         exchange.getResponseBody().write(response);
         exchange.close();
+    }
+
+    private static String jsonEscape(String value) {
+        if (value == null) return "";
+        StringBuilder out = new StringBuilder(value.length() + 8);
+        for (char ch : value.toCharArray()) {
+            switch (ch) {
+                case '"': out.append("\\\""); break;
+                case '\\': out.append("\\\\"); break;
+                case '\n': out.append("\\n"); break;
+                case '\r': out.append("\\r"); break;
+                case '\t': out.append("\\t"); break;
+                default:
+                    if (ch < 0x20) out.append(String.format("\\u%04x", (int) ch));
+                    else out.append(ch);
+            }
+        }
+        return out.toString();
     }
 }

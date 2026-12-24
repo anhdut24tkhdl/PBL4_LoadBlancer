@@ -1,5 +1,6 @@
 package Gateway.monitoring;
 
+import Gateway.connection.BackendConnectionPool;
 import Gateway.model.BackendServer;
 import Gateway.model.ServerMetrics;
 import Gateway.registry.ServerRegistry;
@@ -27,10 +28,16 @@ public class HealthMonitor {
 
     private final ServerRegistry registry;
     private final String metricsPath;
+    private final BackendConnectionPool connectionPool;
 
     public HealthMonitor(ServerRegistry registry, String metricsPath) {
+        this(registry, metricsPath, null);
+    }
+
+    public HealthMonitor(ServerRegistry registry, String metricsPath, BackendConnectionPool connectionPool) {
         this.registry = registry;
         this.metricsPath = metricsPath;
+        this.connectionPool = connectionPool;
     }
 
     public void start(ScheduledExecutorService monitorPool) {
@@ -39,33 +46,48 @@ public class HealthMonitor {
 
     private void checkAllServers() {
         for (BackendServer server : registry.getServers()) {
-            boolean wasAlive = server.isAlive();
-            boolean alive = checkServer(server);
-            server.setAlive(alive);
-
-            if (alive != wasAlive) {
-                AppLogger.LOGGER.info("event=BACKEND_STATE_CHANGED"
-                        + " backend=" + server.getName()
-                        + " state=" + (alive ? "UP" : "DOWN"));
+            // Một lỗi bất ngờ ở một Backend không được làm chết cả HealthMonitor:
+            // scheduleAtFixedRate sẽ hủy mọi lần chạy sau nếu task ném exception.
+            try {
+                checkOne(server);
+            } catch (Throwable t) {
+                AppLogger.LOGGER.log(java.util.logging.Level.WARNING,
+                        "event=HEALTH_CHECK_ERROR backend=" + server.getName(), t);
             }
-
-            if (alive) {
-                collectMetrics(server);
-            } else {
-                ServerMetrics metrics = server.getMetrics();
-                metrics.setCpuUsage(-1);
-                metrics.setRamUsage(-1);
-                metrics.setLatency(-1);
-                metrics.resetPeakLatency();
-            }
-
-            System.out.println(server.getName()
-                    + ": " + (alive ? "UP" : "DOWN")
-                    + " | Connections: " + server.getActiveConnections()
-                    + " | CPU: " + server.getMetrics().getCpuUsage()
-                    + " | RAM: " + server.getMetrics().getRamUsage()
-                    + " | Latency: " + server.getMetrics().getLatency());
         }
+    }
+
+    private void checkOne(BackendServer server) {
+        boolean wasAlive = server.isAlive();
+        boolean alive = checkServer(server);
+        server.setAlive(alive);
+
+        if (alive != wasAlive) {
+            AppLogger.LOGGER.info("event=BACKEND_STATE_CHANGED"
+                    + " backend=" + server.getName()
+                    + " state=" + (alive ? "UP" : "DOWN"));
+            // Socket cũ có thể đã chết khi Backend khởi động lại -> bỏ các kết nối rảnh.
+            if (connectionPool != null) {
+                connectionPool.clearIdle(server);
+            }
+        }
+
+        if (alive) {
+            collectMetrics(server);
+        } else {
+            ServerMetrics metrics = server.getMetrics();
+            metrics.setCpuUsage(-1);
+            metrics.setRamUsage(-1);
+            metrics.setLatency(-1);
+            metrics.resetPeakLatency();
+        }
+
+        AppLogger.LOGGER.fine(server.getName()
+                + ": " + (alive ? "UP" : "DOWN")
+                + " | Connections: " + server.getActiveConnections()
+                + " | CPU: " + server.getMetrics().getCpuUsage()
+                + " | RAM: " + server.getMetrics().getRamUsage()
+                + " | Latency: " + server.getMetrics().getLatency());
     }
 
     private boolean checkServer(BackendServer server) {

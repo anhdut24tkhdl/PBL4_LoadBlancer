@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public class AlgorithmTest {
     private static final String GATEWAY_HOST = "localhost";
-    private static final int GATEWAY_PORT = 5000;
+    private static final int GATEWAY_PORT = Integer.getInteger("gateway.port", 5010);
 
     public static void main(String[] args) throws Exception {
         System.out.println("===============================================================");
@@ -98,7 +98,7 @@ public class AlgorithmTest {
     }
 
     private static String sendHttpRequest(String path) {
-        try (Socket socket = new Socket(GATEWAY_HOST, GATEWAY_PORT);
+        try (Socket socket = GatewayTLS.connect(GATEWAY_HOST, GATEWAY_PORT);
              BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream()));
              PrintWriter writer = new PrintWriter(socket.getOutputStream(), true)) {
 
@@ -109,8 +109,8 @@ public class AlgorithmTest {
 
             String line;
             while ((line = reader.readLine()) != null && !line.isEmpty()) {
-                if (line.toLowerCase().startsWith("x-backend-server:")) {
-                    return line.substring("x-backend-server:".length()).trim();
+                if (line.toLowerCase().startsWith("x-backend-name:")) {
+                    return line.substring("x-backend-name:".length()).trim();
                 }
             }
             return "Unknown Server";
