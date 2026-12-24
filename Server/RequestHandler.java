@@ -49,6 +49,7 @@ public class RequestHandler implements Runnable {
                 String version = parts[2];
                 boolean clientAskedClose = false;
                 boolean invalidHeaders = false;
+                int contentLength = 0;
 
                 String header;
                 while ((header = reader.readLine()) != null && !header.isEmpty()) {
@@ -62,11 +63,26 @@ public class RequestHandler implements Runnable {
                     if ("connection".equals(key) && value.contains("close")) {
                         clientAskedClose = true;
                     }
+                    if ("content-length".equals(key)) {
+                        try {
+                            contentLength = Math.max(0, Integer.parseInt(value));
+                        } catch (NumberFormatException e) {
+                            invalidHeaders = true;
+                        }
+                    }
                 }
 
                 if (invalidHeaders) {
                     sendResponse(output, 400, "Bad Request", "Invalid HTTP headers", "text/plain; charset=UTF-8", true);
                     break;
+                }
+
+                // Đọc bỏ body để không làm hỏng request kế tiếp trên cùng kết nối keep-alive
+                long toSkip = contentLength;
+                while (toSkip > 0) {
+                    long skipped = reader.skip(toSkip);
+                    if (skipped <= 0) break;
+                    toSkip -= skipped;
                 }
 
                 boolean closeAfterResponse = clientAskedClose || !"HTTP/1.1".equalsIgnoreCase(version);
