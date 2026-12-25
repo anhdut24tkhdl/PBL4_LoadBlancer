@@ -5,14 +5,27 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Load Balancer Dashboard</title>
   <style>
-    :root { color-scheme: dark; --panel: #172036; --bg: #0b1020; --line: #2a3654; --muted: #9ba9c7; --green: #38d996; --red: #ff687a; --blue: #65a9ff; }
+    :root { color-scheme: dark; --panel: #172036; --bg: #0b1020; --line: #2a3654; --muted: #9ba9c7; --green: #38d996; --red: #ff687a; --blue: #65a9ff; --amber: #f5b942; }
     * { box-sizing: border-box; }
     body { margin: 0; font-family: Arial, sans-serif; background: var(--bg); color: #f5f7ff; }
     header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 28px max(24px, calc((100% - 1040px) / 2)); border-bottom: 1px solid var(--line); }
     h1 { margin: 0; font-size: 25px; }
     .sub { margin: 7px 0 0; color: var(--muted); }
-    button { border: 1px solid #4f78c8; border-radius: 8px; padding: 10px 14px; background: #1a315e; color: white; cursor: pointer; }
+    .header-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+    button { border: 1px solid #4f78c8; border-radius: 8px; padding: 10px 14px; background: #1a315e; color: white; cursor: pointer; font-size: 14px; }
+    button:hover { background: #23407a; }
+    button.secondary { border-color: var(--line); background: #131b30; color: var(--muted); }
+    button.secondary:hover { color: #fff; border-color: #4f78c8; }
     main { max-width: 1040px; margin: 0 auto; padding: 28px 24px; }
+    .auth-panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; margin-bottom: 20px; }
+    .auth-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .auth-row input { flex: 1; min-width: 220px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: #0c1325; color: #f5f7ff; font-size: 14px; }
+    .auth-hint { margin: 10px 0 0; color: var(--muted); font-size: 13px; }
+    .alert { display: none; margin-bottom: 20px; padding: 14px 16px; border-radius: 10px; border: 1px solid; font-size: 14px; line-height: 1.5; }
+    .alert.visible { display: block; }
+    .alert.error { background: #361420; border-color: #8f2d45; color: #ffd6dc; }
+    .alert.warn { background: #352911; border-color: #8b681d; color: #ffe7ad; }
+    .alert.ok { background: #103227; border-color: #1f7458; color: #c7f9e7; }
     .summary, #server-list { display: grid; gap: 16px; }
     .summary { grid-template-columns: repeat(3, 1fr); margin-bottom: 24px; }
     .summary > div, .server { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
@@ -31,7 +44,6 @@
     .bar { height: 9px; overflow: hidden; background: #0c1325; border-radius: 999px; }
     .bar > i { display: block; height: 100%; background: var(--blue); border-radius: inherit; }
     .down-card { opacity: .62; }
-    footer { max-width: 1040px; margin: 0 auto; padding: 0 24px 28px; color: var(--muted); font-size: 13px; }
     @media (max-width: 640px) { header { align-items: flex-start; flex-direction: column; } .summary { grid-template-columns: 1fr; } }
   </style>
 </head>
@@ -39,14 +51,35 @@
   <header>
     <div>
       <h1>Load Balancer Dashboard</h1>
-      <p class="sub">Theo dõi trạng thái và tải của các Backend Server</p>
+      <p class="sub">Theo dõi trạng thái và tải của các Backend Server (Protected via SSH Tunnel + ACL + Token)</p>
     </div>
-    <button onclick="renderServers()">Làm mới giao diện</button>
+    <div class="header-actions">
+      <button type="button" id="refresh-btn">Làm mới dữ liệu</button>
+      <button type="button" id="lock-btn" class="secondary">Khóa phiên</button>
+    </div>
   </header>
 
   <main>
+    <section class="auth-panel">
+      <form id="auth-form" class="auth-row" autocomplete="off">
+        <input
+          type="password"
+          id="token-input"
+          placeholder="Nhập Dashboard Admin Token (chỉ giữ trong RAM trình duyệt)"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <button type="submit">Xác thực &amp; Kết nối</button>
+      </form>
+      <p class="auth-hint">
+        Token không được lưu vào URL hay localStorage. Khi đóng tab hoặc nhấn Khóa phiên, token sẽ bị xóa khỏi bộ nhớ.
+      </p>
+    </section>
+
+    <div id="status-banner" class="alert" role="alert"></div>
+
     <section class="summary">
-      <div><div class="label">Backend đang hoạt động</div><div class="number" id="up-count">0</div></div>
+      <div><div class="label">Backend đang hoạt động</div><div class="number" id="up-count">0/0</div></div>
       <div><div class="label">Tổng kết nối đang xử lý</div><div class="number" id="connection-count">0</div></div>
       <div><div class="label">Cập nhật lúc</div><div class="number" id="updated-at">--:--:--</div></div>
     </section>
@@ -54,73 +87,199 @@
     <section id="server-list"></section>
   </main>
 
- 
-
   <script>
-    
-    let servers = [];
+    (() => {
+      // Chi giu token trong bo nho RAM (closure), khong luu localStorage/URL.
+      let adminToken = '';
+      let servers = [];
+      let pollTimerId = null;
 
-    const percent = value => Math.max(0, Math.min(100, value));
+      const tokenInput = document.getElementById('token-input');
+      const authForm = document.getElementById('auth-form');
+      const refreshBtn = document.getElementById('refresh-btn');
+      const lockBtn = document.getElementById('lock-btn');
+      const bannerEl = document.getElementById('status-banner');
+      const upCountEl = document.getElementById('up-count');
+      const connCountEl = document.getElementById('connection-count');
+      const updatedAtEl = document.getElementById('updated-at');
+      const serverListEl = document.getElementById('server-list');
 
-    function metric(label, value, width) {
-      return `<div class="metric"><span>${label}</span><div class="bar"><i style="width:${percent(width)}%"></i></div><strong>${value}</strong></div>`;
-    }
+      const percent = value => Math.max(0, Math.min(100, Number.isFinite(value) ? value : 0));
 
-    function renderServers() {
-      const upServers = servers.filter(server => server.alive);
-      document.getElementById('up-count').textContent = `${upServers.length}/${servers.length}`;
-      document.getElementById('connection-count').textContent = servers.reduce((sum, server) => sum + server.connections, 0);
-      document.getElementById('updated-at').textContent = new Date().toLocaleTimeString('vi-VN');
+      function escapeHtml(text) {
+        return String(text ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
 
-      document.getElementById('server-list').innerHTML = servers.map(server => `
-        <article class="server ${server.alive ? '' : 'down-card'}">
-          <div class="server-top">
-            <div><h2>${server.name}</h2><span class="label">${server.host}</span></div>
-            <span class="status ${server.alive ? 'up' : 'down'}">${server.alive ? 'UP' : 'DOWN'}</span>
-          </div>
-          ${metric('CPU', formatMetric(server.cpu, '%'), server.cpu)}
-          ${metric('RAM', formatMetric(server.ram, '%'), server.ram)}
-          ${metric('Latency', formatMetric(server.latency, ' ms'), server.latency / 2)}
-          ${metric('Kết nối', String(server.connections), server.connections * 10)}
-        </article>
-      `).join('');
-    }
+      function showBanner(kind, message) {
+        if (!message) {
+          bannerEl.className = 'alert';
+          bannerEl.textContent = '';
+          return;
+        }
+        bannerEl.className = `alert visible ${kind}`;
+        bannerEl.textContent = message;
+      }
 
-    function formatMetric(value, unit) {
-    return Number.isFinite(value) && value >= 0
-        ? `${value.toFixed(1)}${unit}`
-        : 'N/A';
-}
+      function metric(label, value, width) {
+        return `<div class="metric"><span>${escapeHtml(label)}</span><div class="bar"><i style="width:${percent(width)}%"></i></div><strong>${escapeHtml(value)}</strong></div>`;
+      }
 
-    // Gateway hoặc API sau này có thể gọi hàm này bằng dữ liệu thật.
-    function updateServerMetrics(newServers) {
-      servers = newServers;
-      renderServers();
-    }
+      function formatMetric(value, unit) {
+        return Number.isFinite(value) && value >= 0
+          ? `${value.toFixed(1)}${unit}`
+          : 'N/A';
+      }
 
-    renderServers();
-    async function loadMetricsFromGateway() {
-    try {
-        const response = await fetch(
-            "http://localhost:5005/api/servers"
+      function renderServers() {
+        const upServers = servers.filter(server => server.alive);
+        upCountEl.textContent = `${upServers.length}/${servers.length}`;
+        connCountEl.textContent = String(
+          servers.reduce((sum, server) => sum + (Number(server.connections) || 0), 0)
         );
 
-        if (!response.ok) {
-            throw new Error("Không lấy được dữ liệu Gateway");
+        serverListEl.innerHTML = servers.map(server => `
+          <article class="server ${server.alive ? '' : 'down-card'}">
+            <div class="server-top">
+              <div><h2>${escapeHtml(server.name)}</h2><span class="label">${escapeHtml(server.host)}</span></div>
+              <span class="status ${server.alive ? 'up' : 'down'}">${server.alive ? 'UP' : 'DOWN'}</span>
+            </div>
+            ${metric('CPU', formatMetric(server.cpu, '%'), server.cpu)}
+            ${metric('RAM', formatMetric(server.ram, '%'), server.ram)}
+            ${metric('Latency', formatMetric(server.latency, ' ms'), server.latency / 2)}
+            ${metric('Kết nối', String(server.connections ?? 0), (Number(server.connections) || 0) * 10)}
+          </article>
+        `).join('');
+      }
+
+      function stopPolling() {
+        if (pollTimerId !== null) {
+          clearInterval(pollTimerId);
+          pollTimerId = null;
+        }
+      }
+
+      function startPolling() {
+        stopPolling();
+        pollTimerId = setInterval(() => {
+          loadMetricsFromGateway();
+        }, 5000);
+      }
+
+      function lockSession(bannerKind, message) {
+        adminToken = '';
+        tokenInput.value = '';
+        servers = [];
+        stopPolling();
+        renderServers();
+        updatedAtEl.textContent = '--:--:--';
+        if (message) {
+          showBanner(bannerKind, message);
+        }
+      }
+
+      function resolveApiUrl() {
+        if (window.location.protocol === 'file:') {
+          return null;
+        }
+        return '/api/servers';
+      }
+
+      async function loadMetricsFromGateway() {
+        const apiUrl = resolveApiUrl();
+        if (!apiUrl) {
+          stopPolling();
+          showBanner(
+            'warn',
+            'Không thể gọi API an toàn từ giao thức file:// (Origin null). Hãy mở SSH Tunnel và truy cập http://localhost:5005/ (hoặc port dashboard cục bộ).'
+          );
+          return;
         }
 
-        const data = await response.json();
+        if (!adminToken) {
+          showBanner('warn', 'Vui lòng nhập Admin Token để truy cập Dashboard API.');
+          return;
+        }
 
-        updateServerMetrics(data);
+        try {
+          const response = await fetch(apiUrl, {
+            method: 'GET',
+            cache: 'no-store',
+            headers: {
+              'Authorization': `Bearer ${adminToken}`
+            }
+          });
 
-    } catch (error) {
-        document.getElementById('updated-at').textContent = 'Không kết nối được API Gateway';
-    }
-}
+          if (response.status === 401) {
+            lockSession('error', 'Token không hợp lệ hoặc đã hết hạn (401 Unauthorized). Vui lòng nhập lại token.');
+            return;
+          }
 
-loadMetricsFromGateway();
+          if (response.status === 403) {
+            lockSession('error', 'Bạn không có quyền truy cập Dashboard API (403 Forbidden - bị chặn bởi ACL hoặc CORS).');
+            return;
+          }
 
-setInterval(loadMetricsFromGateway, 5000);
+          if (response.status === 503) {
+            stopPolling();
+            showBanner('error', 'Dashboard API chưa được cấu hình Admin Token trên server (503 Service Unavailable).');
+            return;
+          }
+
+          if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+          }
+
+          const data = await response.json();
+          if (!Array.isArray(data)) {
+            throw new Error('Dữ liệu API không hợp lệ');
+          }
+
+          servers = data;
+          updatedAtEl.textContent = new Date().toLocaleTimeString('vi-VN');
+          renderServers();
+          showBanner('ok', 'Đã kết nối an toàn tới Dashboard API.');
+        } catch (error) {
+          updatedAtEl.textContent = 'Mất kết nối';
+          showBanner('error', 'Không kết nối được tới Dashboard API. Hãy kiểm tra SSH Tunnel và trạng thái Gateway.');
+        }
+      }
+
+      authForm.addEventListener('submit', event => {
+        event.preventDefault();
+        const entered = tokenInput.value.trim();
+        if (!entered) {
+          showBanner('warn', 'Vui lòng nhập Admin Token trước khi kết nối.');
+          return;
+        }
+        adminToken = entered;
+        tokenInput.value = '';
+        loadMetricsFromGateway();
+        startPolling();
+      });
+
+      refreshBtn.addEventListener('click', () => {
+        loadMetricsFromGateway();
+      });
+
+      lockBtn.addEventListener('click', () => {
+        lockSession('warn', 'Đã khóa phiên làm việc và xóa token khỏi bộ nhớ trình duyệt.');
+      });
+
+      renderServers();
+      if (window.location.protocol === 'file:') {
+        showBanner(
+          'warn',
+          'Trang đang mở qua file://. Để đảm bảo CORS chặt chẽ, hãy truy cập Dashboard qua http://localhost:5005/ sau khi mở SSH Tunnel.'
+        );
+      } else {
+        showBanner('warn', 'Nhập Admin Token ở phía trên để bắt đầu giám sát hệ thống.');
+      }
+    })();
   </script>
 </body>
 </html>
