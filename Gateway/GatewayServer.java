@@ -1,6 +1,7 @@
 package Gateway;
 
 import Gateway.api.DashboardApiServer;
+import Gateway.api.DashboardSecurityConfig;
 import Gateway.connection.BackendConnectionPool;
 import Gateway.forwarding.RequestForwarder;
 import Gateway.handler.ClientHandler;
@@ -95,11 +96,14 @@ public class GatewayServer {
 
         healthMonitor.start(monitorPool);
 
-        DashboardApiServer dashboardApi = new DashboardApiServer(registry, dashboardHost, dashboardPort);
+        DashboardSecurityConfig dashboardSecurityConfig =
+                DashboardSecurityConfig.fromConfig(config, dashboardPort);
+        DashboardApiServer dashboardApi = new DashboardApiServer(
+                registry, dashboardHost, dashboardPort, dashboardSecurityConfig);
         try {
             dashboardApi.start();
         } catch (Exception e) {
-            e.printStackTrace();
+            AppLogger.LOGGER.log(Level.SEVERE, "event=DASHBOARD_START_FAILED", e);
         }
 
         // Khởi tạo SSL Server Socket lắng nghe kết nối HTTPS từ Client

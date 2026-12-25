@@ -1,5 +1,7 @@
 *
 !Gateway/
 !Gateway/**
+!config.properties
+!server-dashboard.html
 !docker/
 !docker/gateway-entrypoint.sh
