@@ -31,6 +31,9 @@ import java.util.logging.Level;
 import Gateway.utils.AppLogger;
 import Gateway.utils.SSLContextHelper;
 
+import Gateway.retry.IdempotencyStore;
+import Gateway.retry.RetryPolicy;
+
 
 public class GatewayServer {
     
@@ -133,9 +136,11 @@ public class GatewayServer {
                 System.out.println("   Thuật toán: " + loadBalancer.getClass().getSimpleName());
                 System.out.println("   Dashboard API tại: http://localhost:" + dashboardPort + "/api/servers");
                 System.out.println("=================================================");
+                IdempotencyStore idempotencyStore = new IdempotencyStore();
+                Socket clientSocket;
+                RetryPolicy retryPolicy = new RetryPolicy();
 
                 while (!serverSocket.isClosed()) {
-                    Socket clientSocket;
                     try {
                         clientSocket = serverSocket.accept();
                     } catch (IOException e) {
@@ -151,7 +156,9 @@ public class GatewayServer {
                         continue;
                     }
                     try {
-                        requestPool.execute(new ClientHandler(clientSocket, loadBalancer, forwarder));
+                        requestPool.execute(new ClientHandler(
+                                clientSocket, loadBalancer, forwarder, retryPolicy, idempotencyStore
+                        ));
                     } catch (RejectedExecutionException e) {
                         rejectClient(clientSocket);
                         AppLogger.LOGGER.warning(

@@ -486,4 +486,26 @@ public class Request {
     public Map<String, String> getHeaders() {
         return headers;
     }
+
+        public String getPath() {
+        return path;
+    }
+
+    public String getQuery() {
+        return query;
+    }
+
+    public byte[] getBody() {
+        return body;
+    }
+
+    // Tìm header không phân biệt hoa/thường (ví dụ: Idempotency-Key hoặc idempotency-key)
+    public String getHeader(String name) {
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            if (entry.getKey().equalsIgnoreCase(name)) {
+                return entry.getValue();
+            }
+        }
+        return null;
+    }
 }
