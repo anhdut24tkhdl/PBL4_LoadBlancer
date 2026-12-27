@@ -30,11 +30,9 @@ public class RetryPolicy {
 
     /**
      * Method an toàn/idempotent để retry ngay cả sau khi đã gửi request sang Backend.
+     * POST và PATCH không bao giờ retry sau khi đã gửi vì Backend không tự kiểm tra Idempotency-Key.
      */
     public boolean isSafeOrIdempotent(String method, boolean hasValidKey) {
-        if (hasValidKey) {
-            return true;
-        }
         String m = method.toUpperCase(Locale.ROOT);
         return "GET".equals(m)
                 || "HEAD".equals(m)
@@ -50,8 +48,10 @@ public class RetryPolicy {
         if (isSafeOrIdempotent(m, hasValidKey)) {
             return true;
         }
-        // PUT/DELETE có thể retry khi CHƯA chạm tới Backend
-        return "PUT".equals(m) || "DELETE".equals(m);
+        // PUT/DELETE hoặc POST/PATCH có Idempotency-Key có thể retry khi CHƯA chạm tới Backend
+        return "PUT".equals(m)
+                || "DELETE".equals(m)
+                || (hasValidKey && ("POST".equals(m) || "PATCH".equals(m)));
     }
 
     /**

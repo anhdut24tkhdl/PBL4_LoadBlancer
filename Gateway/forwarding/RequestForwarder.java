@@ -85,24 +85,44 @@ public void forward(
                     : headerLatencyMs;
             backend.getMetrics().recordPeakLatencySample(peakSampleMs);
             byte[] clientHeaders = buildClientHeaders(headers.rawHeaders);
-            // Nếu là mã lỗi có thể retry (429/500/502/503/504) và body nhỏ có Content-Length:
-            // đọc tạm error body và ném RetryableStatusException TRƯỚC khi gửi gì cho client.
-            if (bufferRetryableStatus
-                    && overloadedOrFailed
-                    && (noBody || (!headers.chunked
-                            && headers.contentLength >= 0
-                            && headers.contentLength <= MAX_ERROR_BODY_BYTES))) {
-                byte[] errorBody = noBody
-                        ? new byte[0]
-                        : readExactlyBytes(backendIn, (int) headers.contentLength);
-                // Không tái sử dụng kết nối đã trả 5xx
-                reusable = (headers.statusCode == 429 && !headers.connectionClose);
-                throw new RetryableStatusException(
-                        headers.statusCode,
-                        headers.retryAfter,
-                        clientHeaders,
-                        errorBody
-                );
+            // Nếu là mã lỗi có thể retry (429/500/502/503/504):
+            // đọc tạm error body (hỗ trợ cả Content-Length và chunked <= 256 KB) TRƯỚC khi gửi gì cho client.
+            ChunkedBufferResult overflowChunkedError = null;
+            if (bufferRetryableStatus && overloadedOrFailed) {
+                if (noBody) {
+                    reusable = (headers.statusCode == 429 && !headers.connectionClose);
+                    throw new RetryableStatusException(
+                            headers.statusCode,
+                            headers.retryAfter,
+                            clientHeaders,
+                            new byte[0]
+                    );
+                } else if (!headers.chunked
+                        && headers.contentLength >= 0
+                        && headers.contentLength <= MAX_ERROR_BODY_BYTES) {
+                    byte[] errorBody = readExactlyBytes(backendIn, (int) headers.contentLength);
+                    // Không tái sử dụng kết nối đã trả 5xx
+                    reusable = (headers.statusCode == 429 && !headers.connectionClose);
+                    throw new RetryableStatusException(
+                            headers.statusCode,
+                            headers.retryAfter,
+                            clientHeaders,
+                            errorBody
+                    );
+                } else if (headers.chunked) {
+                    ChunkedBufferResult buffered = readChunkedErrorUpToLimit(backendIn, MAX_ERROR_BODY_BYTES);
+                    if (buffered.complete) {
+                        reusable = (headers.statusCode == 429 && !headers.connectionClose);
+                        throw new RetryableStatusException(
+                                headers.statusCode,
+                                headers.retryAfter,
+                                clientHeaders,
+                                buffered.bytes
+                        );
+                    }
+                    // Quá 256 KB -> không retry, phát phần đã đọc rồi stream phần còn lại cho client
+                    overflowChunkedError = buffered;
+                }
             }
             // Từ đây tuyệt đối không được retry sang backend khác.
             responseStarted = true;
@@ -113,7 +133,19 @@ public void forward(
             flushClient(clientOut);
             // 4. Streaming response body (đồng thời capture nếu cần cache Idempotency-Key)
             if (!noBody) {
-                if (headers.chunked) {
+                if (overflowChunkedError != null) {
+                    writeAndCapture(clientOut, overflowChunkedError.bytes, capture);
+                    if (overflowChunkedError.pendingChunkBytes > 0) {
+                        copyExactly(backendIn, clientOut, overflowChunkedError.pendingChunkBytes, capture);
+                        int cr = backendIn.read();
+                        int lf = backendIn.read();
+                        if (cr != '\r' || lf != '\n') {
+                            throw new IOException("Invalid chunk data terminator");
+                        }
+                        writeAndCapture(clientOut, CRLF, capture);
+                    }
+                    forwardChunked(backendIn, clientOut, capture);
+                } else if (headers.chunked) {
                     forwardChunked(backendIn, clientOut, capture);
                 } else if (headers.contentLength >= 0) {
                     copyExactly(backendIn, clientOut, headers.contentLength, capture);
@@ -686,6 +718,67 @@ public void forward(
             read += n;
         }
         return data;
+    }
+
+    private ChunkedBufferResult readChunkedErrorUpToLimit(InputStream backendIn, int maxBytes)
+            throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        while (true) {
+            String sizeLine = readLine(backendIn, MAX_CHUNK_LINE_SIZE);
+            String sizeText = sizeLine.split(";", 2)[0].trim();
+            long chunkSize;
+            try {
+                chunkSize = Long.parseLong(sizeText, 16);
+                if (chunkSize < 0) {
+                    throw new NumberFormatException();
+                }
+            } catch (NumberFormatException e) {
+                throw new IOException("Invalid chunk size: " + sizeText, e);
+            }
+
+            byte[] sizeBytes = (sizeLine + "\r\n").getBytes(StandardCharsets.ISO_8859_1);
+            buf.write(sizeBytes);
+
+            if (chunkSize == 0) {
+                int trailerBytes = 0;
+                while (true) {
+                    String trailer = readLine(backendIn, MAX_CHUNK_LINE_SIZE);
+                    trailerBytes += trailer.length() + 2;
+                    if (trailerBytes > MAX_HEADER_SIZE) {
+                        throw new IOException("HTTP trailers too large");
+                    }
+                    buf.write((trailer + "\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                    if (trailer.isEmpty()) {
+                        return new ChunkedBufferResult(true, buf.toByteArray(), 0);
+                    }
+                }
+            }
+
+            if (chunkSize > maxBytes || buf.size() + chunkSize + 2 > maxBytes) {
+                return new ChunkedBufferResult(false, buf.toByteArray(), chunkSize);
+            }
+
+            byte[] chunkData = readExactlyBytes(backendIn, (int) chunkSize);
+            int cr = backendIn.read();
+            int lf = backendIn.read();
+            if (cr != '\r' || lf != '\n') {
+                throw new IOException("Invalid chunk data terminator");
+            }
+            buf.write(chunkData);
+            buf.write(CRLF);
+        }
+    }
+
+    private static final class ChunkedBufferResult {
+        final boolean complete;
+        final byte[] bytes;
+        final long pendingChunkBytes;
+
+        ChunkedBufferResult(boolean complete, byte[] bytes, long pendingChunkBytes) {
+            this.complete = complete;
+            this.bytes = bytes;
+            this.pendingChunkBytes = pendingChunkBytes;
+        }
     }
 
     // Thêm tham số ResponseCapture vào copyExactly / forwardChunked / copyUntilEof

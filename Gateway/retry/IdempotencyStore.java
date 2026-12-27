@@ -4,12 +4,13 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Kho lưu trữ Idempotency-Key dùng chung cho mọi Backend (vì mọi request đều qua Gateway).
- * Trong hệ thống production có nhiều Gateway, có thể thay ConcurrentHashMap bằng Redis/Database.
+ * Khóa được cô lập theo danh tính người dùng (Authorization/Cookie) và không lưu Set-Cookie.
  */
 public class IdempotencyStore {
     private static final long DEFAULT_TTL_MS = 5 * 60 * 1000L; // 5 phút
@@ -26,6 +27,60 @@ public class IdempotencyStore {
 
     public IdempotencyStore(long ttlMs) {
         this.ttlMs = ttlMs;
+    }
+
+    /**
+     * Gắn Idempotency-Key với danh tính người dùng (Authorization + Cookie) để tránh lộ cache giữa các user.
+     */
+    public static String buildScopedKey(String idempotencyKey, String authorizationHeader, String cookieHeader) {
+        String auth = authorizationHeader == null ? "" : authorizationHeader.trim();
+        String cookie = cookieHeader == null ? "" : cookieHeader.trim();
+        if (auth.isEmpty() && cookie.isEmpty()) {
+            return "anon:" + idempotencyKey;
+        }
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update(auth.getBytes(StandardCharsets.UTF_8));
+            md.update((byte) 0);
+            md.update(cookie.getBytes(StandardCharsets.UTF_8));
+            byte[] digest = md.digest();
+            StringBuilder hex = new StringBuilder(digest.length * 2 + 1 + idempotencyKey.length());
+            for (byte b : digest) {
+                hex.append(Character.forDigit((b >> 4) & 0xF, 16));
+                hex.append(Character.forDigit(b & 0xF, 16));
+            }
+            hex.append(':').append(idempotencyKey);
+            return hex.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 not available", e);
+        }
+    }
+
+    /**
+     * Loại bỏ Set-Cookie/Set-Cookie2 khỏi header lưu cache để không phát lại cookie phiên của request đầu.
+     */
+    public static byte[] stripSetCookieHeaders(byte[] rawHeaders) {
+        if (rawHeaders == null) {
+            return null;
+        }
+        String text = new String(rawHeaders, StandardCharsets.ISO_8859_1);
+        String[] lines = text.split("\r\n", -1);
+        StringBuilder filtered = new StringBuilder(text.length());
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            if (line.isEmpty()) {
+                break;
+            }
+            if (i > 0) {
+                String lower = line.toLowerCase(Locale.ROOT);
+                if (lower.startsWith("set-cookie:") || lower.startsWith("set-cookie2:")) {
+                    continue;
+                }
+            }
+            filtered.append(line).append("\r\n");
+        }
+        filtered.append("\r\n");
+        return filtered.toString().getBytes(StandardCharsets.ISO_8859_1);
     }
 
     /**
@@ -79,17 +134,18 @@ public class IdempotencyStore {
     }
 
     /**
-     * Lưu kết quả response sau khi Backend xử lý hoàn chỉnh.
+     * Lưu kết quả response sau khi Backend xử lý hoàn chỉnh (đã lọc bỏ Set-Cookie).
      */
     public void complete(String key, byte[] payloadHash, byte[] clientHeaders, byte[] body) {
         if (clientHeaders == null || body == null || body.length > MAX_CACHED_BODY_BYTES) {
             release(key, payloadHash);
             return;
         }
+        byte[] sanitizedHeaders = stripSetCookieHeaders(clientHeaders);
         long expiresAt = System.currentTimeMillis() + ttlMs;
         entries.computeIfPresent(key, (k, existing) -> {
             if (existing.inProgress && Arrays.equals(existing.payloadHash, payloadHash)) {
-                return Entry.completed(payloadHash, expiresAt, clientHeaders, body);
+                return Entry.completed(payloadHash, expiresAt, sanitizedHeaders, body);
             }
             return existing;
         });

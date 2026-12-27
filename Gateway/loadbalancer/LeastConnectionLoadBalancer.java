@@ -5,7 +5,9 @@ import Gateway.model.BackendServer;
 import Gateway.registry.ServerRegistry;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class LeastConnectionLoadBalancer implements LoadBalancer {
@@ -17,7 +19,7 @@ public class LeastConnectionLoadBalancer implements LoadBalancer {
         this.registry = registry;
     }
 
-    private BackendServer findLeastConnectedServer() {
+    private BackendServer findLeastConnectedServer(Set<String> excludedBackends) {
 
         List<BackendServer> candidates = new ArrayList<>();
 
@@ -25,7 +27,7 @@ public class LeastConnectionLoadBalancer implements LoadBalancer {
 
         for (BackendServer server : registry.getServers()) {
 
-            if (!server.isAlive()) {
+            if (!server.isAlive() || LoadBalancer.isExcluded(server, excludedBackends)) {
                 continue;
             }
 
@@ -54,14 +56,24 @@ public class LeastConnectionLoadBalancer implements LoadBalancer {
     }
 
     @Override
-    public BackendServer selectServer() {
-        return findLeastConnectedServer();
+    public synchronized BackendServer selectServer() {
+        return findLeastConnectedServer(Collections.emptySet());
+    }
+
+    @Override
+    public synchronized BackendServer selectServer(Set<String> excludedBackends) {
+        return findLeastConnectedServer(excludedBackends);
     }
 
     @Override
     public synchronized BackendServer selectServerForRequest() {
+        return selectServerForRequest(Collections.emptySet());
+    }
 
-        BackendServer server = findLeastConnectedServer();
+    @Override
+    public synchronized BackendServer selectServerForRequest(Set<String> excludedBackends) {
+
+        BackendServer server = findLeastConnectedServer(excludedBackends);
 
         if (server != null) {
             server.increaseConnections();

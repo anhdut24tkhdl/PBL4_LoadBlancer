@@ -6,12 +6,15 @@ import Gateway.model.ServerMetrics;
 import Gateway.registry.ServerRegistry;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 public class DynamicLoadBalancer implements LoadBalancer {
 
     private final ServerRegistry registry;
     private static final double EPSILON = 1e-9;
+    private static final double MAX_CONNECTIONS = 20.0;
     private int tieBreaker = 0;
 
     public DynamicLoadBalancer(ServerRegistry registry) {
@@ -34,13 +37,19 @@ public class DynamicLoadBalancer implements LoadBalancer {
 
     @Override
     public synchronized BackendServer selectServer() {
+        return selectServer(Collections.emptySet());
+    }
+
+    @Override
+    public synchronized BackendServer selectServer(Set<String> excludedBackends) {
 
         double lowestScore = Double.MAX_VALUE;
         List<BackendServer> candidates = new ArrayList<>();
 
         for (BackendServer server : registry.getServers()) {
 
-            if (!server.isAlive() || server.getMetrics() == null) {
+            if (!server.isAlive() || server.getMetrics() == null
+                    || LoadBalancer.isExcluded(server, excludedBackends)) {
                 continue;
             }
 
@@ -55,7 +64,7 @@ public class DynamicLoadBalancer implements LoadBalancer {
             );
 
             double normLatency = safeLatency(metrics.getLatency()) / 1000.0 * 100.0;
-            double normConn = server.getActiveConnections() / 50.0 * 100.0;
+            double normConn = server.getActiveConnections() / MAX_CONNECTIONS * 100.0;
 
             double score =
                     0.35 * normCpu
@@ -87,8 +96,13 @@ public class DynamicLoadBalancer implements LoadBalancer {
 
     @Override
     public synchronized BackendServer selectServerForRequest() {
+        return selectServerForRequest(Collections.emptySet());
+    }
 
-        BackendServer server = selectServer();
+    @Override
+    public synchronized BackendServer selectServerForRequest(Set<String> excludedBackends) {
+
+        BackendServer server = selectServer(excludedBackends);
 
         if (server != null) {
             server.increaseConnections();

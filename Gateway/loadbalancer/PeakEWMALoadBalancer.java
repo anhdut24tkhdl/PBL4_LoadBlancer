@@ -3,6 +3,8 @@ package Gateway.loadbalancer;
 import Gateway.model.BackendServer;
 import Gateway.registry.ServerRegistry;
 
+import java.util.Collections;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 
 public class PeakEWMALoadBalancer implements LoadBalancer {
@@ -15,13 +17,18 @@ public class PeakEWMALoadBalancer implements LoadBalancer {
 
     @Override
     public synchronized BackendServer selectServer() {
+        return selectServer(Collections.emptySet());
+    }
+
+    @Override
+    public synchronized BackendServer selectServer(Set<String> excludedBackends) {
         BackendServer best = null;
         double bestScore = Double.POSITIVE_INFINITY;
         int tiedServers = 0;
         long nowNanos = System.nanoTime();
 
         for (BackendServer server : registry.getServers()) {
-            if (!server.isAlive()) {
+            if (!server.isAlive() || LoadBalancer.isExcluded(server, excludedBackends)) {
                 continue;
             }
 
@@ -54,7 +61,12 @@ public class PeakEWMALoadBalancer implements LoadBalancer {
 
     @Override
     public synchronized BackendServer selectServerForRequest() {
-        BackendServer server = selectServer();
+        return selectServerForRequest(Collections.emptySet());
+    }
+
+    @Override
+    public synchronized BackendServer selectServerForRequest(Set<String> excludedBackends) {
+        BackendServer server = selectServer(excludedBackends);
 
         if (server != null) {
             server.increaseConnections();

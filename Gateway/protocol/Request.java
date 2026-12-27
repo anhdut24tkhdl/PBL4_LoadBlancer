@@ -19,7 +19,8 @@ import javax.net.ssl.SSLSocket;
 public class Request {
 
     private static final int MAX_HEADER_BYTES = 16 * 1024;
-    private static final int MAX_BODY_BYTES = 2 * 1024 * 1024;
+    // Khớp với giới hạn multipart 6 MB (file 5 MB + metadata) của OnlineExam
+    private static final int MAX_BODY_BYTES = 6 * 1024 * 1024;
     // Hạn tổng (không phải mỗi lần đọc) để chống client gửi từng byte rất chậm (slow client)
     private static final long HEADER_DEADLINE_NANOS = 10_000_000_000L;
     private static final long BODY_DEADLINE_NANOS = 30_000_000_000L;

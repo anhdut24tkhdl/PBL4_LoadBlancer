@@ -18,6 +18,8 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -29,6 +31,7 @@ public class HealthMonitor {
     private final ServerRegistry registry;
     private final String metricsPath;
     private final BackendConnectionPool connectionPool;
+    private final Set<String> metricsUnavailableBackends = ConcurrentHashMap.newKeySet();
 
     public HealthMonitor(ServerRegistry registry, String metricsPath) {
         this(registry, metricsPath, null);
@@ -75,6 +78,7 @@ public class HealthMonitor {
         if (alive) {
             collectMetrics(server);
         } else {
+            metricsUnavailableBackends.remove(server.getAddressKey());
             ServerMetrics metrics = server.getMetrics();
             metrics.setCpuUsage(-1);
             metrics.setRamUsage(-1);
@@ -128,14 +132,20 @@ public class HealthMonitor {
             double[] values = parseMetrics(body.toString());
             metrics.setCpuUsage(values[0]);
             metrics.setRamUsage(values[1]);
+            metricsUnavailableBackends.remove(server.getAddressKey());
 
         } catch (IOException | URISyntaxException | NumberFormatException e) {
             // Metrics unavailable does not mean that the backend itself is down.
             metrics.setCpuUsage(-1);
             metrics.setRamUsage(-1);
-            AppLogger.LOGGER.fine("event=METRICS_UNAVAILABLE"
+            String message = "event=METRICS_UNAVAILABLE"
                     + " backend=" + server.getName()
-                    + " reason=" + e.getMessage());
+                    + " reason=" + e.getMessage();
+            if (metricsUnavailableBackends.add(server.getAddressKey())) {
+                AppLogger.LOGGER.warning(message);
+            } else {
+                AppLogger.LOGGER.fine(message);
+            }
         } finally {
             if (connection != null) connection.disconnect();
         }

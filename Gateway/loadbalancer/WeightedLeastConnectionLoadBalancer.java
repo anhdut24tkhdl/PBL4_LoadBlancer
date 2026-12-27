@@ -5,8 +5,9 @@ import Gateway.model.BackendServer;
 import Gateway.registry.ServerRegistry;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Set;
 
 public class WeightedLeastConnectionLoadBalancer implements LoadBalancer {
 
@@ -17,13 +18,13 @@ public class WeightedLeastConnectionLoadBalancer implements LoadBalancer {
         this.registry = registry;
     }
 
-    private BackendServer findBestServer() {
+    private BackendServer findBestServer(Set<String> excludedBackends) {
         List<BackendServer> candidates = new ArrayList<>();
         int bestConnections = 0;
         int bestWeight = 1;
 
         for (BackendServer server : registry.getServers()) {
-            if (!server.isAlive()) {
+            if (!server.isAlive() || LoadBalancer.isExcluded(server, excludedBackends)) {
                 continue;
             }
 
@@ -69,13 +70,23 @@ public class WeightedLeastConnectionLoadBalancer implements LoadBalancer {
 
     @Override
     public synchronized BackendServer selectServer() {
-        return findBestServer();
+        return findBestServer(Collections.emptySet());
+    }
+
+    @Override
+    public synchronized BackendServer selectServer(Set<String> excludedBackends) {
+        return findBestServer(excludedBackends);
     }
 
     @Override
     public synchronized BackendServer selectServerForRequest() {
+        return selectServerForRequest(Collections.emptySet());
+    }
 
-        BackendServer server = findBestServer();
+    @Override
+    public synchronized BackendServer selectServerForRequest(Set<String> excludedBackends) {
+
+        BackendServer server = findBestServer(excludedBackends);
 
         if (server != null) {
             server.increaseConnections();

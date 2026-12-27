@@ -3,7 +3,9 @@ package Gateway.loadbalancer;
 import Gateway.model.BackendServer;
 import Gateway.registry.ServerRegistry;
 
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
@@ -21,8 +23,13 @@ public class RoundRobinLoadBalancer implements LoadBalancer {
 
     @Override
     public BackendServer selectServer() {
+        return selectServer(Collections.emptySet());
+    }
+
+    @Override
+    public BackendServer selectServer(Set<String> excludedBackends) {
         List<BackendServer> aliveServers = registry.getServers().stream()
-                .filter(BackendServer::isAlive)
+                .filter(server -> server.isAlive() && !LoadBalancer.isExcluded(server, excludedBackends))
                 .collect(Collectors.toList());
 
         if (aliveServers.isEmpty()) {

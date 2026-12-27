@@ -65,6 +65,10 @@ public class BackendServer {
         return port;
     }
 
+    public String getAddressKey() {
+        return host + ":" + port;
+    }
+
     public boolean isAlive() {
         return alive;
     }

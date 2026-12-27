@@ -13,7 +13,10 @@ import java.io.OutputStream;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Set;
 import java.util.logging.Level;
 
@@ -64,9 +67,17 @@ public class ClientHandler implements Runnable {
             String method = request.getMethod();
             boolean isHead = "HEAD".equalsIgnoreCase(method);
 
+            // Chặn truy cập từ bên ngoài vào endpoint metrics nội bộ
+            if (isBlockedInternalEndpoint(request.getPath())) {
+                AppLogger.LOGGER.warning("event=BLOCKED_INTERNAL_ENDPOINT path=" + request.getPath());
+                sendErrorResponse(clientOut, 403, isHead);
+                return;
+            }
+
             // 1. Kiểm tra Idempotency-Key (nếu client có gửi)
             String rawKey = request.getHeader("Idempotency-Key");
             String idempotencyKey = null;
+            String scopedIdempotencyKey = null;
             byte[] payloadHash = null;
 
             if (rawKey != null) {
@@ -75,12 +86,17 @@ public class ClientHandler implements Runnable {
                     return;
                 }
                 idempotencyKey = rawKey.trim();
+                scopedIdempotencyKey = IdempotencyStore.buildScopedKey(
+                        idempotencyKey,
+                        request.getHeader("Authorization"),
+                        request.getHeader("Cookie")
+                );
                 payloadHash = IdempotencyStore.hashPayload(
                         method, request.getPath(), request.getQuery(), request.getBody()
                 );
 
                 IdempotencyStore.BeginResult begin =
-                        idempotencyStore.begin(idempotencyKey, payloadHash);
+                        idempotencyStore.begin(scopedIdempotencyKey, payloadHash);
 
                 if (begin.status == IdempotencyStore.Status.HIT) {
                     AppLogger.LOGGER.info("event=IDEMPOTENCY_HIT key=" + idempotencyKey);
@@ -99,7 +115,7 @@ public class ClientHandler implements Runnable {
                 }
             }
 
-            boolean hasValidKey = (idempotencyKey != null);
+            boolean hasValidKey = (scopedIdempotencyKey != null);
             boolean canRetryAfterSend = retryPolicy.isSafeOrIdempotent(method, hasValidKey);
             boolean canRetryBeforeSend = retryPolicy.canRetryBeforeSend(method, hasValidKey);
             int maxAttempts = (canRetryAfterSend || canRetryBeforeSend)
@@ -116,10 +132,15 @@ public class ClientHandler implements Runnable {
             for (int attempt = 1; attempt <= maxAttempts; attempt++) {
                 BackendServer backend = selectBackend(triedBackends);
                 if (backend == null) {
-                    AppLogger.LOGGER.warning("event=NO_BACKEND_AVAILABLE attempt=" + attempt);
+                    if (triedBackends.isEmpty()) {
+                        AppLogger.LOGGER.warning("event=NO_BACKEND_AVAILABLE attempt=" + attempt);
+                    } else {
+                        AppLogger.LOGGER.warning("event=NO_UNTRIED_BACKEND_AVAILABLE attempt=" + attempt
+                                + " tried_count=" + triedBackends.size());
+                    }
                     break;
                 }
-                triedBackends.add(backend.getHost() + ":" + backend.getPort());
+                triedBackends.add(backend.getAddressKey());
 
                 boolean mayRetryStatus = canRetryAfterSend && attempt < maxAttempts;
                 long backoffMs = -1;
@@ -134,12 +155,12 @@ public class ClientHandler implements Runnable {
                     );
 
                     if (hasValidKey) {
-                        if (result.statusCode < 500 && result.statusCode != 429 && result.body != null) {
+                        if (result.statusCode >= 200 && result.statusCode < 400 && result.body != null) {
                             idempotencyStore.complete(
-                                    idempotencyKey, payloadHash, result.clientHeaders, result.body
+                                    scopedIdempotencyKey, payloadHash, result.clientHeaders, result.body
                             );
                         } else {
-                            idempotencyStore.release(idempotencyKey, payloadHash);
+                            idempotencyStore.release(scopedIdempotencyKey, payloadHash);
                         }
                     }
 
@@ -268,7 +289,7 @@ public class ClientHandler implements Runnable {
             }
 
             if (!completed && hasValidKey) {
-                idempotencyStore.release(idempotencyKey, payloadHash);
+                idempotencyStore.release(scopedIdempotencyKey, payloadHash);
             }
 
             if (!completed && !responseStarted && !clientWriteFailed) {
@@ -284,21 +305,64 @@ public class ClientHandler implements Runnable {
         }
     }
 
-    // Ưu tiên chọn Backend chưa từng thử ở lượt trước
+    // Chọn và tăng bộ đếm kết nối nguyên tử bên trong LoadBalancer, loại trừ các Backend đã thử
     private BackendServer selectBackend(Set<String> tried) {
-        BackendServer candidate = null;
-        for (int i = 0; i < 5; i++) {
-            BackendServer picked = loadBalancer.selectServer();
-            if (picked == null) {
-                return null;
-            }
-            candidate = picked;
-            if (!tried.contains(picked.getHost() + ":" + picked.getPort())) {
-                break;
-            }
+        return loadBalancer.selectServerForRequest(tried);
+    }
+
+    private static boolean isBlockedInternalEndpoint(String rawPath) {
+        String normalized = normalizePath(rawPath);
+        return "/api/metrics".equals(normalized)
+                || normalized.startsWith("/api/metrics/")
+                || "/onlineexam/api/metrics".equals(normalized)
+                || normalized.startsWith("/onlineexam/api/metrics/");
+    }
+
+    private static String normalizePath(String rawPath) {
+        if (rawPath == null || rawPath.isEmpty()) {
+            return "/";
         }
-        candidate.increaseConnections();
-        return candidate;
+        String decoded = decodePercentEncoded(rawPath);
+        Deque<String> stack = new ArrayDeque<>();
+        for (String segment : decoded.split("[/\\\\]")) {
+            int semi = segment.indexOf(';');
+            String clean = semi >= 0 ? segment.substring(0, semi) : segment;
+            if (clean.isEmpty() || ".".equals(clean)) {
+                continue;
+            }
+            if ("..".equals(clean)) {
+                if (!stack.isEmpty()) {
+                    stack.removeLast();
+                }
+                continue;
+            }
+            stack.addLast(clean.toLowerCase(Locale.ROOT));
+        }
+        if (stack.isEmpty()) {
+            return "/";
+        }
+        return "/" + String.join("/", stack);
+    }
+
+    private static String decodePercentEncoded(String input) {
+        if (input.indexOf('%') < 0) {
+            return input;
+        }
+        StringBuilder out = new StringBuilder(input.length());
+        for (int i = 0; i < input.length(); i++) {
+            char ch = input.charAt(i);
+            if (ch == '%' && i + 2 < input.length()) {
+                int hi = Character.digit(input.charAt(i + 1), 16);
+                int lo = Character.digit(input.charAt(i + 2), 16);
+                if (hi >= 0 && lo >= 0) {
+                    out.append((char) ((hi << 4) | lo));
+                    i += 2;
+                    continue;
+                }
+            }
+            out.append(ch);
+        }
+        return out.toString();
     }
 
     private boolean sleepQuietly(long ms) {
@@ -327,6 +391,7 @@ public class ClientHandler implements Runnable {
         String statusText;
         switch (statusCode) {
             case 400: statusText = "Bad Request"; break;
+            case 403: statusText = "Forbidden"; break;
             case 408: statusText = "Request Timeout"; break;
             case 409: statusText = "Conflict"; break;
             case 413: statusText = "Content Too Large"; break;

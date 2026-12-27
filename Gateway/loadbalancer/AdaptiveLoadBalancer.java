@@ -6,7 +6,9 @@ import Gateway.model.ServerMetrics;
 import Gateway.registry.ServerRegistry;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 public class AdaptiveLoadBalancer implements LoadBalancer {
 
@@ -33,14 +35,15 @@ public class AdaptiveLoadBalancer implements LoadBalancer {
     private static final double LATENCY_HIGH = 400.0;
     private static final double LATENCY_LOW = 250.0;
 
-    private static final double CONN_HIGH = 35.0;
-    private static final double CONN_LOW = 20.0;
+    // Ngưỡng kết nối trung bình/backend phù hợp với Gateway tối đa 20 luồng xử lý
+    private static final double CONN_HIGH = 5.0;
+    private static final double CONN_LOW = 3.0;
 
     private static final double SERVER_CPU_LIMIT = 85.0;
     private static final double SERVER_RAM_LIMIT = 90.0;
 
     private static final double MAX_LATENCY_MS = 1000.0;
-    private static final double MAX_CONNECTIONS = 50.0;
+    private static final double MAX_CONNECTIONS = 20.0;
     private static final double EPSILON = 1e-9;
 
     private int tieBreaker = 0;
@@ -57,6 +60,11 @@ public class AdaptiveLoadBalancer implements LoadBalancer {
 
     @Override
     public synchronized BackendServer selectServer() {
+        return selectServer(Collections.emptySet());
+    }
+
+    @Override
+    public synchronized BackendServer selectServer(Set<String> excludedBackends) {
 
         List<BackendServer> servers = registry.getServers();
 
@@ -148,14 +156,15 @@ public class AdaptiveLoadBalancer implements LoadBalancer {
                 break;
         }
 
-        // BƯỚC 4: Tìm các server có score thấp nhất
+        // BƯỚC 4: Tìm các server có score thấp nhất (bỏ qua server đã thử nếu đang retry)
         double lowestScore = Double.MAX_VALUE;
 
         List<BackendServer> candidates = new ArrayList<>();
 
         for (BackendServer server : servers) {
 
-            if (!server.isAlive() || server.getMetrics() == null) {
+            if (!server.isAlive() || server.getMetrics() == null
+                    || LoadBalancer.isExcluded(server, excludedBackends)) {
                 continue;
             }
 
@@ -207,8 +216,13 @@ public class AdaptiveLoadBalancer implements LoadBalancer {
 
     @Override
     public synchronized BackendServer selectServerForRequest() {
+        return selectServerForRequest(Collections.emptySet());
+    }
 
-        BackendServer server = selectServer();
+    @Override
+    public synchronized BackendServer selectServerForRequest(Set<String> excludedBackends) {
+
+        BackendServer server = selectServer(excludedBackends);
 
         if (server != null) {
             server.increaseConnections();

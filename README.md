@@ -19,8 +19,8 @@ Client ──HTTPS──► Gateway (:5000) ──pool──► Backend 1 (Tomca
 | Cân bằng tải | 6 thuật toán, chọn bằng cấu hình hoặc tham số dòng lệnh (mục 3). |
 | Connection Pool | Tái sử dụng kết nối tới từng Backend, giới hạn số kết nối đồng thời (mục 4). |
 | Health Monitor | Mỗi 1 s kiểm tra Backend còn sống không và lấy CPU/RAM; Backend DOWN bị loại khỏi vòng chọn. |
-| Retry | Request GET/HEAD thử lại tối đa 3 lần khi Backend lỗi hoặc timeout. POST/PUT/PATCH/DELETE chỉ gửi 1 lần để tránh thực hiện trùng. |
-| Bảo vệ Gateway | Giới hạn header, body, số luồng xử lý; quá tải thì trả 503 (mục 5). |
+| Retry | Request `GET`/`HEAD`/`OPTIONS`/`TRACE` thử lại tối đa 3 lần sang Backend khác khi lỗi/timeout (hỗ trợ cả response lỗi `Content-Length` và `chunked` ≤ 256 KB). `PUT`/`DELETE` và `POST`/`PATCH` có `Idempotency-Key` chỉ retry khi chưa gửi request sang Backend. `Idempotency-Key` được tách theo danh tính (`Authorization`/`Cookie`), không cache `Set-Cookie` và chỉ cache phản hồi `2xx`/`3xx`. |
+| Bảo vệ Gateway | Giới hạn header, body (tối đa 6 MB), số luồng xử lý; chặn `/OnlineExam/api/metrics` và `/api/metrics` từ client ngoài (403); quá tải thì đóng kết nối ngay để tránh treo bắt tay TLS. |
 | Ghi log | Ghi sự kiện vào `logs/gateway.log` (mục 7). |
 | Dashboard | API JSON và trang HTML hiển thị trạng thái từng Backend (mục 8). |
 
@@ -89,11 +89,11 @@ Tham số dòng lệnh (nếu có) được ưu tiên hơn `loadbalancer.algorit
 | `round_robin` (`rr`) | Lần lượt từng Backend đang UP. |
 | `least_connection` (`lc`) | Chọn Backend có ít request đang xử lý nhất; hòa thì xoay vòng. |
 | `weighted_least_connection` (`wlc`) | Như trên nhưng so sánh `kết nối / trọng số` (nhân chéo để tránh sai số số thực); hòa thì ưu tiên theo trọng số. |
-| `dynamic` | Tính điểm tổng hợp từ CPU, RAM, độ trễ và số kết nối, chọn điểm thấp nhất. Chỉ số chưa có thì dùng giá trị trung tính (RAM/CPU 50 %, độ trễ 250 ms). |
+| `dynamic` | Tính điểm tổng hợp từ CPU, RAM, độ trễ và số kết nối (chuẩn hóa theo ngưỡng tối đa 20 luồng), chọn điểm thấp nhất. Chỉ số chưa có thì dùng giá trị trung tính (RAM/CPU 50 %, độ trễ 250 ms). |
 | `adaptive` (`alb`) | Giống `dynamic` nhưng tự chuyển chế độ theo tình trạng hệ thống: `NORMAL`, `HIGH_CPU`, `HIGH_RAM`, `HIGH_CONCURRENCY`, `HIGH_LATENCY`, `CRITICAL`. Mỗi chỉ số có ngưỡng vào và ngưỡng ra khác nhau (hysteresis) để không đổi chế độ liên tục. |
 | `peak_ewma` | Điểm = độ trễ đỉnh × (số request đang xử lý + 1). Độ trễ làm mượt bằng EWMA (α = 0,2), độ trễ đỉnh suy giảm theo hàm mũ (hằng số 10 s). Backend mới chưa có số đo được thăm dò bằng một request. Phản hồi 429 hoặc 5xx bị cộng phạt 1000 ms. Điểm bằng nhau thì chọn ngẫu nhiên. |
 
-Ngưỡng của `adaptive` (vào / ra): CPU 75 % / 65 %, RAM 80 % / 70 %, độ trễ 400 ms / 250 ms, số kết nối 35 % / 20 % của mức 50 kết nối. Trạng thái `CRITICAL` khi có từ hai chỉ số trở lên cùng ở mức cảnh báo.
+Ngưỡng của `adaptive` (vào / ra): CPU 75 % / 65 %, RAM 80 % / 70 %, độ trễ 400 ms / 250 ms, số kết nối trung bình mỗi Backend 5 / 3 (phù hợp Gateway 20 luồng). Trạng thái `CRITICAL` khi có từ hai chỉ số trở lên cùng ở mức cảnh báo.
 
 ## 4. Connection Pool
 
@@ -116,8 +116,9 @@ Gateway tự trả các mã sau khi chưa gửi gì cho client:
 | Mã | Khi nào |
 |---|---|
 | 400 | Request sai cú pháp |
+| 403 | Client bên ngoài truy cập đường dẫn nội bộ (`/api/metrics`, `/OnlineExam/api/metrics`) |
 | 408 | Client gửi request quá chậm: header quá 10 s, body quá 30 s (tổng thời gian), hoặc quá 15 s cho mỗi lần đọc |
-| 413 | Body lớn hơn 2 MB |
+| 413 | Body lớn hơn 6 MB |
 | 414 | Request line dài hơn 8192 byte |
 | 417 | Có `Expect: 100-continue` (không hỗ trợ) |
 | 431 | Header lớn hơn 16 KB |
@@ -125,9 +126,9 @@ Gateway tự trả các mã sau khi chưa gửi gì cho client:
 | 505 | Phiên bản HTTP không hỗ trợ |
 | 502 | Backend lỗi kết nối hoặc trả dữ liệu không hợp lệ |
 | 504 | Backend hoặc pool quá thời gian |
-| 503 | Không có Backend UP, hoặc Gateway quá tải |
+| 503 | Không có Backend UP |
 
-Gateway xử lý bằng 20 luồng với hàng đợi 100 request; vượt quá thì trả 503 ngay. Khi response đã bắt đầu gửi cho client mà Backend lỗi, Gateway không retry và không ghi thêm response nào khác.
+Gateway xử lý bằng 20 luồng với hàng đợi 100 request; vượt quá thì đóng kết nối ngay (`GATEWAY_OVERLOADED`) thay vì trả 503 để tránh treo ở bước bắt tay TLS. Khi response đã bắt đầu gửi cho client mà Backend lỗi, Gateway không retry và không ghi thêm response nào khác.
 
 ## 6. Health Monitor
 
@@ -185,7 +186,7 @@ Khi dùng Backend này, hãy sửa `server.N.host`/`port` trong `config.properti
 - Chưa hỗ trợ sticky session: các request liên tiếp của một người dùng có thể đến Backend khác nhau.
 - Gateway chuyển `X-Forwarded-For/Proto/Host/Port` cho Backend; Backend (Tomcat) cần cấu hình `RemoteIpValve` nếu muốn dùng IP thật của client.
 - Gateway luôn đóng kết nối với client sau mỗi response (`Connection: close`).
-- Retry có thể chọn lại đúng Backend vừa lỗi.
+- Retry loại trừ các Backend đã thử trong cùng request, nhưng chỉ retry sau khi gửi đối với `GET`/`HEAD`/`OPTIONS`/`TRACE` (không retry `POST`/`PATCH` sau khi đã gửi vì Backend không tự kiểm tra `Idempotency-Key`).
 - Chưa hỗ trợ request body `chunked`, `Expect: 100-continue`, WebSocket.
 - Mặc định Gateway và Dashboard chỉ chấp nhận kết nối từ chính máy chạy chúng (`127.0.0.1`).
 - Khi quá tải (hàng đợi đầy), Gateway đóng kết nối thay vì trả 503 để không bị treo ở bước bắt tay TLS.
